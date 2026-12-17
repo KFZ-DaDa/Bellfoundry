@@ -124,8 +124,10 @@ class History:
         # Sum exact severities for a whole set at once. The seven masks
         # select the advisories with bit i set in their severity (0..100).
         higher = mask & exploited
-        return sum(((mask & b).bit_count() + 9 * (higher & b).bit_count()) << i
-                   for i, b in enumerate(self._severity))
+        total = 0
+        for i, b in enumerate(self._severity):
+            total += ((mask & b).bit_count() + 9 * (higher & b).bit_count()) << i
+        return total
 
     def summary(self, day):
         # Called only for days strictly before the live day. Monotonic
@@ -135,7 +137,8 @@ class History:
         published = self.published(day)
         exploited = self._exploited_masks[bisect_right(self._exploited_days, day)]
         cutoffs = [(day - delay, mask & self.published(day - delay - 1))
-                   for delay, mask in self._delays.items()]
+                   for delay, mask in sorted(self._delays.items())]
+        weights = {0: 0}
         count = overdue = flagged = risk = 0
         for log in self.by_deployment.values():
             end = bisect_right(log.days, day)
@@ -145,22 +148,31 @@ class History:
             if not active:
                 continue
             late = 0
+            continuous, last = active, end - 1
             for cutoff, eligible in cutoffs:
                 # To be overdue, the exposure must already be open *before*
-                # the cutoff, and survive every intervening scan.
-                possible = active & eligible
-                if possible:
-                    start = bisect_left(log.days, cutoff, 0, end) - 1
-                    if start >= 0:
-                        late |= reduce(and_, log.masks[start:end], possible)
+                # the cutoff, and survive every intervening scan. Visit
+                # shorter deadlines first to intersect each scan only once.
+                if not continuous & eligible:
+                    continue
+                start = bisect_left(log.days, cutoff, 0, last + 1) - 1
+                if start < 0:
+                    break
+                continuous = reduce(and_, log.masks[start:last], continuous)
+                if not continuous:
+                    break
+                late |= continuous & eligible
+                last = start
             count += active.bit_count()
             overdue += late.bit_count()
             flagged += (active & exploited).bit_count()
             _, criticality, _ = log.settings_at(day)
-            weight = self._weight(active, exploited)
-            if late:
-                weight += 4 * self._weight(late, exploited)
-            risk += criticality * weight
+            # Reuse severity totals across sites with the same advisories.
+            if active not in weights:
+                weights[active] = self._weight(active, exploited)
+            if late not in weights:
+                weights[late] = self._weight(late, exploited)
+            risk += criticality * (weights[active] + 4 * weights[late])
         answer = {"day": day, "open_exposures": count, "overdue": overdue,
                   "exploited_open": flagged, "risk": risk}
         if len(self._summaries) >= 512:
