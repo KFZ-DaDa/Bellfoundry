@@ -5,10 +5,8 @@ Scans save those positions in *request* order. Plan results save the chosen
 release references, so recovery doesn't have to rerun the scheduling policy.
 """
 
-from base64 import b64decode, b64encode
+from binascii import hexlify, unhexlify
 from collections import defaultdict
-from functools import reduce
-from operator import or_
 from struct import pack, unpack
 
 from domain import version_key
@@ -20,6 +18,7 @@ class Releases:
     def __init__(self):
         self.items = []
         self.names = []
+        self.versions = []
         self.refs = {}
 
     def add(self, body):
@@ -27,6 +26,7 @@ class Releases:
         self.refs[name, version] = len(self.items)
         self.items.append({"package": name, "version": version})
         self.names.append(name)
+        self.versions.append(version_key(version))
 
     def scan(self, did, key, body):
         # Deployment IDs contain no spaces. Keys can contain spaces and
@@ -35,7 +35,8 @@ class Releases:
             refs = [self.refs[p["package"], p["version"]] for p in body["packages"]]
         except KeyError:
             return None  # A changed retry mentions an unknown release.
-        packed = b64encode(pack(f">{len(refs)}I", *refs))
+        # Two bytes cover the published ceiling of 3,000 release positions.
+        packed = hexlify(pack(f">{len(refs)}H", *refs))
         return b" ".join((b"S" + did.encode(), str(body["day"]).encode(), packed,
                           key.encode("latin1")))
 
@@ -48,7 +49,7 @@ class Releases:
 
 
 class ScanReceipt:
-    """Small immutable-in-practice snapshot. Expand packages only on retry."""
+    """Freeze the settings at scan time. Expand packages only on retry."""
 
     __slots__ = ("team", "criticality", "windows")
 
@@ -65,6 +66,17 @@ class ScanReceipt:
         }})
 
 
+class PlanReceipt:
+    """Keep a recovered plan compact until the caller needs its reply."""
+
+    def __init__(self, targets):
+        self.targets = targets
+
+    def response(self, book, body):
+        upgrades = [{"deployment_id": did, **book.items[ref]} for did, ref in self.targets]
+        return 201, encode({"plan": {**body, "upgrades": upgrades}})
+
+
 class Recovery:
     """Validate scan/plan histories before making restored state visible."""
 
@@ -72,24 +84,35 @@ class Recovery:
         self.domain = session.domain
         self.book = session.book
         self.history = defaultdict(list)
+        self.receipts = {}
+        self.last_day = (b"0", 0)
         self._coverage_at = None
 
     def scan(self, did, raw_day, encoded):
-        day = int(raw_day)
-        raw = b64decode(encoded, validate=True)
-        if (str(day).encode() != raw_day or day < self.domain.day or len(raw) % 4
-                or b64encode(raw) != encoded):
+        previous, day = self.last_day
+        if raw_day != previous:
+            day = int(raw_day)
+            if str(day).encode() != raw_day:
+                raise ValueError("bad day")
+            self.last_day = raw_day, day
+        raw = unhexlify(encoded)
+        if day < self.domain.day or len(raw) % 2 or hexlify(raw) != encoded:
             raise ValueError("bad scan")
-        refs = unpack(f">{len(raw) // 4}I", raw)
+        refs = unpack(f">{len(raw) // 2}H", raw)
         names = self.book.names
-        if ((refs and max(refs) >= len(names))
-                or len(set(map(names.__getitem__, refs))) != len(refs)):
-            raise ValueError("bad scan")
+        try:
+            if len({names[i] for i in refs}) != len(refs):
+                raise ValueError("duplicate package")
+        except IndexError as exc:
+            raise ValueError("unknown release") from exc
         self.history[did].append((day, refs))
         self.domain.day = day
-        return ScanReceipt(self.domain.deployments[did])
+        if did not in self.receipts:
+            self.receipts[did] = ScanReceipt(self.domain.deployments[did])
+        return self.receipts[did]
 
     def complete_change(self, dep):
+        self.receipts.pop(dep["deployment_id"], None)
         scans = self.history.get(dep["deployment_id"])
         if scans:
             dep["last_scan_day"], refs = scans[-1]
@@ -134,32 +157,30 @@ class Recovery:
         """A completed plan is data. Enforce §§1 and 10 independently of rank."""
         if type(targets) is not list or len(targets) > slots:
             raise ValueError("bad plan")
-        assigned = set()
-        upgrades = []
-        items, names = self.book.items, self.book.names
+        remaining = {}
+        versions, names = self.book.versions, self.book.names
+        n = len(names)
         for pair in targets:
             if type(pair) is not list or len(pair) != 2:
                 raise ValueError("bad upgrade")
             did, ref = pair
-            if (type(did) is not str or did not in self.history
-                    or type(ref) is not int or not 0 <= ref < len(items)
-                    or day % 7 not in self.domain.deployments[did]["windows"]):
+            if type(did) is not str or type(ref) is not int or not 0 <= ref < n:
                 raise ValueError("ineligible upgrade")
-            name = names[ref]
-            current = next((r for r in self.history[did][-1][1] if names[r] == name), None)
-            if (current is None or (did, name) in assigned
-                    or version_key(items[current]["version"]) >= version_key(items[ref]["version"])):
+            if did not in remaining:
+                if did not in self.history or day % 7 not in self.domain.deployments[did]["windows"]:
+                    raise ValueError("ineligible deployment")
+                remaining[did] = {names[r]: r for r in self.history[did][-1][1]}
+            current = remaining[did].pop(names[ref], None)
+            if current is None or versions[current] >= versions[ref]:
                 raise ValueError("illegal upgrade")
-            assigned.add((did, name))
-            upgrades.append({"deployment_id": did, **items[ref]})
         if len(targets) < slots:
             self._coverage()
             for did, scans in self.history.items():
                 if day % 7 in self.domain.deployments[did]["windows"]:
-                    for ref in scans[-1][1]:
-                        if self._closable[ref] and (did, names[ref]) not in assigned:
-                            raise ValueError("unused slot")
-        return upgrades
+                    refs = remaining[did].values() if did in remaining else scans[-1][1]
+                    if any(map(self._closable.__getitem__, refs)):
+                        raise ValueError("unused slot")
+        return targets
 
     def finish(self):
         # Only the final installation is needed in the live indices. For
@@ -169,16 +190,21 @@ class Recovery:
             return
         self._coverage()
         domain = self.domain
-        mask_of = self._masks.__getitem__
+        masks = self._masks
         for did, scans in self.history.items():
             since, latest = scans[-1]
             packages = {self.book.names[i]: self.book.items[i]["version"] for i in latest}
             opened = {}
-            remaining = reduce(or_, map(mask_of, latest), 0)
+            remaining = 0
+            for ref in latest:
+                remaining |= masks[ref]
             for j in range(len(scans) - 2, -2, -1):
                 if not remaining:
                     break
-                past = reduce(or_, map(mask_of, scans[j][1]), 0) if j >= 0 else 0
+                past = 0
+                if j >= 0:
+                    for ref in scans[j][1]:
+                        past |= masks[ref]
                 starts = remaining & ~past
                 while starts:
                     bit = starts & -starts

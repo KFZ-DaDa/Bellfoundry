@@ -26,19 +26,21 @@ class Journal:
 
     def records(self):
         for (record,) in self.db.execute("SELECT record FROM events ORDER BY seq"):
-            yield from record.split(b"\n")
+            if record.startswith(b"@"):
+                yield from Archive.unpack(json.loads(record[1:]))
+            else:
+                yield record
 
     def append(self, record):
         with self.db:
             self.db.execute("INSERT INTO events(record) VALUES (?)", (record,))
 
-    def replace(self, records):
+    def replace(self, archive):
         # A power loss cannot leave the new reset mixed with the old history.
+        snapshot = b"@" + archive.export()
         with self.db:
             self.db.execute("DELETE FROM events")
-            for start in range(0, len(records), 2048):
-                batch = b"\n".join(records[start:start + 2048])
-                self.db.execute("INSERT INTO events(record) VALUES (?)", (batch,))
+            self.db.execute("INSERT INTO events(record) VALUES (?)", (snapshot,))
 
     def close(self):
         self.db.close()
@@ -85,6 +87,20 @@ class Archive:
                 blocks.append(self._pack(self._tail))
             self._export = encode({"format": _FORMAT, "blocks": blocks, "sha256": self._digest(blocks)})
         return self._export
+
+    @classmethod
+    def read(cls, doc):
+        archive = cls()
+        archive.records = list(cls.unpack(doc))
+        # The complete blocks were already checked. Preserve them instead
+        # of deflating the entire history a second time on import.
+        archive._blocks = doc["blocks"].copy()
+        if archive._blocks:
+            tail = zlib.decompress(base64.b64decode(archive._blocks[-1]))
+            if len(tail) < _BLOCK:
+                archive._blocks.pop()
+                archive._tail.extend(tail)
+        return archive
 
     @classmethod
     def unpack(cls, doc):

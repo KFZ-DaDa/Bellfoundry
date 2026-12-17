@@ -91,6 +91,36 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(choose(state, 1, 2), [{"deployment_id": "x", "package": "p",
                                                "version": _v(1)}])
 
+    def test_narrow_fix_among_conflicting_releases_is_not_lost(self):
+        # The sole fix opens a different risk. Every regional risk minimum
+        # could omit this one release, but the pair still requires a slot.
+        ads = [_advisory("old", [(None, 153), (154, None)], 70),
+               _advisory("new", [(153, 154)], 100, exploited=True)]
+        table = _Catalog([_v(i) for i in range(3000)], ads, 90, 1)
+        self.assertEqual(table.best(_v(0), {"old": 1}, 7),
+                         (_v(153), 7 * (350000 - 1000000)))
+        self.assertIsNone(table.best(_v(154), {"old": 1}, 7))
+
+    def test_wide_choice_prices_retained_deadlines(self):
+        ads = [_advisory("a", [(None, 100)], 96), _advisory("b", [(None, 5), (100, None)], 82)]
+        table = _Catalog([_v(i) for i in range(260)], ads, 100, 1)
+        self.assertEqual(table.best(_v(0), {"a": 1, "b": 100}, 7), (_v(259), 480000 * 7))
+        self.assertEqual(table.best(_v(0), {"a": 100, "b": 1}, 7), (_v(99), 410000 * 7))
+
+    def test_prevention_is_eligible_and_does_not_hide_required_closures(self):
+        ads = [_advisory(1, [(None, 1)], 20), _advisory(2, [(1, None)], 99, exploited=True)]
+        state = SimpleNamespace(
+            releases={"p": {_v(0), _v(1)}, "q": {_v(0), _v(1)}},
+            advisories={a["advisory_id"]: a for a in ads},
+            exposures={"d": {"1": 0}, "off": {}},
+            deployments={"d": {"packages": {"p": _v(0), "q": _v(0)},
+                               "criticality": 1, "windows": [1]},
+                         "off": {"packages": {"q": _v(0)}, "criticality": 5, "windows": [0]}})
+        self.assertEqual(choose(state, 1, 1), [{"deployment_id": "d", "package": "q",
+                                               "version": _v(1)}])
+        self.assertEqual({(row["deployment_id"], row["package"]) for row in choose(state, 1, 10)},
+                         {("d", "q"), ("d", "p")})
+
 
 if __name__ == "__main__":
     unittest.main()

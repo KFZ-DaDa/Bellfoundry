@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from collections import defaultdict
+from itertools import islice
 
 from domain import fix_by, version_key
 
@@ -39,12 +40,15 @@ class _Catalog:
         self.potentially_due = [0] * 8
         self._profiles = {}
         self._answers = {}
+        self._order = None
+        self._weights = {0: 0}
+        self._neutral = {}
         for i, a in enumerate(advisories):
             spans = _intervals(keys, a["ranges"])
             severity = a["severity"]
             weight = severity * (10000 if a["exploited_day"] is not None
                                  else 1000 + likelihood * a["likelihood"])
-            self.terms.append((a["advisory_id"], fix_by(0, severity), weight, spans))
+            self.terms.append((a["advisory_id"], fix_by(0, severity), weight, spans, 1 << i))
             for gap in range(1, 8):
                 if day + gap - 1 > fix_by(a["published_day"], severity):
                     self.potentially_due[gap] |= 1 << i
@@ -74,6 +78,8 @@ class _Catalog:
             self.ideal[i] = latest.get(common)
             latest.setdefault(self.masks[i], i)
             common &= self.masks[i]
+        # For equal advisory sets only the newest occurrence can win a tie.
+        self._distinct = list(reversed(latest.values()))
         self.day = day
 
     def best(self, version, opened, gap):
@@ -105,7 +111,9 @@ class _Catalog:
         before = self.cost[idx] * gap
         adjustment = None
         ideal = self.ideal[idx]
-        for (_, lifetime, weight, spans), opened in zip(terms, days):
+        if ideal is None and len(self.versions) - idx > 64:
+            return self._wide_choice(idx, gap, terms, days)
+        for (_, lifetime, weight, spans, _), opened in zip(terms, days):
             overdue = min(gap, self.day + gap - 1 - opened - lifetime)
             if overdue <= 0:
                 continue
@@ -134,12 +142,75 @@ class _Catalog:
                     best = rank
         return self.versions[-best[2]], before - best[0]
 
+    def _wide_choice(self, idx, gap, terms, days):
+        """Bound work when many releases have conflicting advisory ranges.
 
-def _candidates(domain, day, *, likelihood=1, windows=True):
+        Consider the cheapest closing releases, plus a risk minimum in
+        each region of the release history. The first group guarantees
+        coverage even when the only fix is a narrow gap far from a minimum.
+        Score the resulting alternatives with exact per-installation dates.
+        """
+        if self._order is None:
+            n = len(self._distinct)
+
+            def rank(j):
+                return self.cost[j], self.masks[j].bit_count(), -j
+
+            self._order = sorted(self._distinct, key=rank)
+            width = (n + 15) // 16
+            self._minima = [min(self._distinct[i:i + width], key=rank)
+                            for i in range(0, n, width)]
+            # Bit k in an advisory weight contributes 2**k per set member.
+            # Count intersections in parallel with arbitrary-precision ints.
+            bits = max(t[2] for t in self.terms).bit_length()
+            self._planes = [sum(t[4] for t in self.terms if t[2] & (1 << k))
+                            for k in range(bits)]
+        current = self.masks[idx]
+        alternatives = (j for j in self._order if j > idx and current & ~self.masks[j])
+        late = [0] * (gap + 1)
+        for (_, life, _, _, bit), opened in zip(terms, days):
+            count = self.day + gap - 1 - opened - life
+            if count > 0:
+                late[min(count, gap)] |= bit
+        penalties = [(4 * count, mask) for count, mask in enumerate(late) if mask]
+        if not penalties:
+            j = next(alternatives)
+            return self.versions[j], gap * (self.cost[idx] - self.cost[j])
+
+        choices = set(islice(alternatives, 3))
+        choices.update(j for j in self._minima if j > idx and current & ~self.masks[j])
+        best = None
+        for j in choices:
+            gain = gap * (self.cost[idx] - self.cost[j])
+            for multiplier, mask in penalties:
+                fixed = mask & ~self.masks[j]
+                if fixed not in self._weights:
+                    self._weights[fixed] = sum((fixed & plane).bit_count() << k
+                                               for k, plane in enumerate(self._planes))
+                gain += multiplier * self._weights[fixed]
+            order = gain, -self.masks[j].bit_count(), j
+            if best is None or order > best:
+                best = order
+        return self.versions[best[2]], best[0]
+
+    def neutral(self, version):
+        """Newest alternative that introduces no new known exposure."""
+        idx = self.indices[version]
+        if idx not in self._neutral:
+            current = self.masks[idx]
+            self._neutral[idx] = next(
+                (j for j in range(len(self.masks) - 1, idx, -1) if not self.masks[j] & ~current),
+                idx)
+        j = self._neutral[idx]
+        return self.versions[j], j - idx
+
+
+def _candidates(domain, day, *, likelihood=1, windows=True, catalogs=None):
     advisories = defaultdict(list)
     for a in domain.advisories.values():
         advisories[a["package"]].append(a)
-    catalogs = {}
+    if catalogs is None:
+        catalogs = {}
     for did, dep in domain.deployments.items():
         opened = domain.exposures[did]
         if not opened or day % 7 not in dep["windows"]:
@@ -159,14 +230,49 @@ def _candidates(domain, day, *, likelihood=1, windows=True):
 def choose(domain, day, slots):
     if not slots:
         return []
-    jobs = list(_candidates(domain, day))
+    catalogs = {}
+    jobs = list(_candidates(domain, day, catalogs=catalogs))
     # Project the risk until the next eligible day. When the queue is long
     # everyone may wait longer, so lean more heavily on risk per day.
     excess = max(0, len(jobs) - slots)
+
     def priority(job):
         did, name, _, gain, gap = job
+        # 420 is a common multiple of all possible gaps, 1 through 7.
         return -gain * (slots * gap + excess) * (420 // gap), did, name
 
     jobs.sort(key=priority)
+    if jobs and jobs[min(slots, len(jobs)) - 1][3] < 0:
+        jobs = _avoid_harm(domain, day, slots, jobs, catalogs)
     return [{"deployment_id": d, "package": p, "version": v}
             for d, p, v, _, _ in jobs[:slots]]
+
+
+def _avoid_harm(domain, day, slots, jobs, catalogs):
+    """Prefer safe preventive work over knowingly increasing exposure risk."""
+    chosen = [job for job in jobs if job[3] >= 0]
+    used = {(d, p) for d, p, *_ in chosen}
+    safe = []
+    uncatalogued = defaultdict(list)
+    for a in domain.advisories.values():
+        if a["package"] not in catalogs:
+            uncatalogued[a["package"]].append(a)
+    for did, dep in domain.deployments.items():
+        if day % 7 not in dep["windows"]:
+            continue
+        for name, current in dep["packages"].items():
+            if (did, name) in used:
+                continue
+            if name not in catalogs:
+                catalogs[name] = _Catalog(domain.releases[name], uncatalogued[name], day, 1)
+            version, distance = catalogs[name].neutral(current)
+            if distance:
+                safe.append((-distance * dep["criticality"], did, name, version))
+    for _, did, name, version in sorted(safe):
+        if len(chosen) >= slots:
+            break
+        chosen.append((did, name, version, 0, 1))
+        used.add((did, name))
+    # If capacity still remains, include every other possible close (§1.4).
+    chosen.extend(j for j in jobs if (j[0], j[1]) not in used)
+    return chosen

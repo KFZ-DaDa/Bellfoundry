@@ -2,6 +2,7 @@
 
 from http.client import HTTPConnection
 import json
+import random
 import sqlite3
 import threading
 import unittest
@@ -53,6 +54,16 @@ class ServiceTests(unittest.TestCase):
         retry = b'{ "version":"1.0.0", "package":"p", "day":0 }'
         self.assertEqual(self.post("/releases", retry, key="k")[0], 201)
         self.assertEqual(before, self.export())
+
+    def test_reads_enforce_authorization_and_path_before_body(self):
+        for path, role, status, code in (
+                ("/summary", "wrong", 401, "unauthenticated"),
+                ("/summary", "s", 403, "forbidden"),
+                ("/deployments/absent", "o", 404, "not_found"),
+                ("/deployments/d", "o", 422, "validation_failed"),
+                ("/exposures", "o", 422, "validation_failed"),
+                ("/_test/export", "o", 422, "validation_failed")):
+            self.error(self.api.handle("GET", path, "Bearer " + role, raw=b'{"x":1}'), status, code)
 
     def test_reconstruct_frozen_receipts_and_failures(self):
         data = {"day": 0, "packages": [{"package": "p", "version": "1.0.0"}]}
@@ -147,6 +158,76 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.export(), before)
         summary = self.api.handle("GET", "/summary", "Bearer o")
         self.assertEqual(json.loads(summary[1])["day"], 10**30)
+
+    def test_rejects_invalid_compact_records_with_valid_checksums(self):
+        self.post("/releases", RELEASE, key="r")
+        self.post("/releases", dict(RELEASE, version="1.0.1"), key="r2")
+        self.post("/advisories", {"day": 0, "advisory_id": "a", "package": "p",
+                  "ranges": [{"introduced": None, "fixed": "1.0.1"}],
+                  "severity": 90, "likelihood": 100}, key="a")
+        self.post("/deployments/d/scans", {"day": 0, "packages": [
+            {"package": "p", "version": "1.0.0"}]}, "s", "scan")
+        original = self.export()
+        records = list(Archive.unpack(json.loads(original)))
+        def plan(targets, day=0):
+            return encode(["plan", None, "p", {"slots": 2, "day": day}, targets])
+
+        for record in (b"Sd 1 bad index", b"Sz 1  empty", b"Sd -1  time",
+                       b"Sd 1 00010000 duplicate", b"Sd 1 0002 unknown",
+                       records[-1], plan([]), plan([["d", 0]]), plan([["d", 1]], 1),
+                       plan([["d", 1], ["d", 1]]), plan([["d", True]]), plan([["x", 1]])):
+            archive = Archive()
+            for event in records + [record]:
+                archive.append(event)
+            self.error(self.post("/_test/import", archive.export()), 422, "validation_failed")
+            self.assertEqual(self.export(), original)
+
+    def test_repeated_transfers_preserve_future_behavior(self):
+        # Keep an uninterrupted service as a control for repeated restores.
+        control = Service(":memory:")
+        self.addCleanup(control.journal.close)
+        rng = random.Random(19)
+        seq = 0
+        receipts = []
+
+        def write(path, body, role):
+            nonlocal seq
+            seq += 1
+            args = ("POST", path, "Bearer " + role, f"key {seq}", encode(body))
+            reply = control.handle(*args)
+            self.assertEqual(self.api.handle(*args), reply)
+            self.assertIn(reply[0], (200, 201, 204))
+            receipts.append((args, reply))
+
+        write("/_test/reset", RESET, "o")
+        for name in ("p", "q", "r"):
+            for version in range(5):
+                write("/releases", dict(RELEASE, package=name, version=f"1.0.{version}"), "f")
+        for day in range(55):
+            if day % 2 == 0:
+                write("/advisories", {"day": day, "advisory_id": f"a{day}",
+                      "package": rng.choice("pqr"), "severity": rng.randint(0, 100),
+                      "likelihood": rng.randint(0, 1000),
+                      "ranges": [{"introduced": None, "fixed": f"1.0.{rng.randint(1, 4)}"},
+                                 {"introduced": "1.0.4", "fixed": None}]}, "f")
+            if day % 6 == 1:
+                write(f"/advisories/a{day - 1}/exploited", {"day": day}, "f")
+            if day % 3 == 1:
+                write("/deployments/d/changes", {"day": day, "criticality": rng.randint(1, 5),
+                      "windows": rng.sample(range(7), 4)}, "o")
+            for _ in range(rng.randint(0, 3)):
+                write("/deployments/d/scans", {"day": day, "packages": [
+                    {"package": p, "version": f"1.0.{rng.randrange(5)}"}
+                    for p in rng.sample("pqr", rng.randrange(4))]}, "s")
+            write("/plans", {"day": day, "slots": rng.randrange(5)}, "o")
+            if day % 5 == 0:
+                self.assertEqual(self.post("/_test/import", self.export()), (204, b""))
+            for path in ("/summary", "/exposures", "/deployments/d"):
+                self.assertEqual(self.api.handle("GET", path, "Bearer o"),
+                                 control.handle("GET", path, "Bearer o"))
+        for args, reply in receipts[1:]:
+            self.assertEqual(self.api.handle(*args), reply)
+        self.assertEqual(self.export(), control.handle("GET", "/_test/export")[1])
 
     def test_write_failure_cannot_leak_uncommitted_state(self):
         original = self.export()

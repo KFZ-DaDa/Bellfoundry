@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, unquote
 
 from domain import Domain, Problem, validate, validate_reset
 from planner import choose
-from replay import Recovery, Releases, ScanReceipt
+from replay import PlanReceipt, Recovery, Releases, ScanReceipt
 from storage import Archive, Journal, encode
 
 
@@ -72,7 +72,7 @@ _header = re.compile(r"[\t\x20-\x7e\x80-\xff]{1,200}")
 
 
 def valid_key(key):
-    return type(key) is str and key.strip(" \t") == key and _header.fullmatch(key)
+    return type(key) is str and key.strip(" \t") == key and _header.fullmatch(key) is not None
 
 
 class Session:
@@ -80,7 +80,7 @@ class Session:
 
     def __init__(self, reset=None):
         self.domain = None
-        self.replies = {}
+        self.replies = {role: {} for role in set(WRITER.values())}
         self.book = Releases()
         self.archive = Archive()
         if reset is not None:
@@ -91,8 +91,8 @@ class Session:
         validate(op, body)
         if not valid_key(key):
             raise Problem(422, "validation_failed")
-        scope = WRITER[op], key
-        previous = self.replies.get(scope)
+        receipts = self.replies[WRITER[op]]
+        previous = receipts.get(key)
         if previous is not None:
             saved, receipt = previous
             if isinstance(receipt, ScanReceipt):
@@ -101,6 +101,8 @@ class Session:
                 raise Problem(409, "idempotency_key_reuse")
             if recovery or saved != encode((op, ident, key, body)):
                 raise Problem(409, "idempotency_key_reuse")
+            if isinstance(receipt, PlanReceipt):
+                return receipt.response(self.book, body), None
             return receipt, None
         # Only requests that reached the key check bind a key. Refusals
         # from this point onwards are committed exactly like successes.
@@ -116,22 +118,26 @@ class Session:
                 self.book.add(body)
             if recovery and op == "changes":
                 recovery.complete_change(result["deployment"])
+            if recovery and op == "plans":
+                receipts[key] = encode((op, ident, key, body)), PlanReceipt(targets)
+                return None, encode(("plan", None, key, body, targets))
             reply = status, encode(result)
         except Problem as exc:
             reply = failure(exc)
         if op == "scans" and reply[0] == 200:
             command = self.book.scan(ident, key, body)
-            self.replies[scope] = command, ScanReceipt(self.domain.deployments[ident])
+            receipts[key] = command, ScanReceipt(self.domain.deployments[ident])
         else:
             command = encode((op, ident, key, body))
-            self.replies[scope] = command, reply
+            receipts[key] = command, reply
             if op == "plans" and reply[0] == 201:
                 command = self.book.plan(key, body, result["plan"]["upgrades"])
-        self.archive.append(command)
+        if not recovery:
+            self.archive.append(command)
         return reply, command
 
     @classmethod
-    def restore(cls, records):
+    def restore(cls, records, archive=None):
         records = iter(records)
         first = next(records, None)
         if first is None:
@@ -141,17 +147,20 @@ class Session:
         session = cls(reset)
         if session.archive.records[0] != first:
             raise ValueError("noncanonical reset")
+        if archive is not None:
+            session.archive = archive
         recovery = Recovery(session)
+        scans = session.replies["scanner"]
+        deployments = {did.encode(): did for did in session.domain.deployments}
         for record in records:
+            if archive is None:
+                session.archive.append(record)
             if record.startswith(b"S"):
                 name, raw_day, refs, raw_key = record.split(b" ", 3)
-                ident, key = name[1:].decode("ascii"), raw_key.decode("latin1")
-                scope = "scanner", key
-                if (ident not in session.domain.deployments
-                        or not valid_key(key) or scope in session.replies):
+                ident, key = deployments.get(name[1:]), raw_key.decode("latin1")
+                if ident is None or not valid_key(key) or key in scans:
                     raise ValueError("bad scan command")
-                session.replies[scope] = record, recovery.scan(ident, raw_day, refs)
-                session.archive.append(record)
+                scans[key] = record, recovery.scan(ident, raw_day, refs)
                 continue
             event = parse(record)
             if type(event) is not list or len(event) not in (4, 5):
@@ -195,17 +204,20 @@ class Service:
                     candidate = Session(body)
                 else:
                     try:
-                        candidate = Session.restore(Archive.unpack(body))
+                        archive = Archive.read(body)
+                        candidate = Session.restore(archive.records, archive)
                     except (Problem, ValueError, RecursionError) as exc:
                         raise Problem(422, "validation_failed") from exc
                 # A long import can be checked while the current state is in
                 # use. Only a fully reconstructed replacement gets published.
                 with self.lock:
-                    self.journal.replace(candidate.archive.records)
+                    self.journal.replace(candidate.archive)
                     self.session = candidate
                 return 204, b""
             with self.lock:
                 if (method, path) == ("GET", "/_test/export"):
+                    if raw:
+                        raise Problem(422, "validation_failed")
                     return 200, self.session.archive.export()
                 return self._request(method, path, query, authorization, key, raw)
         except Problem as exc:
@@ -225,6 +237,8 @@ class Service:
         if ident is not None:
             domain.check_path(op, ident, caller)
         if method == "GET":
+            if raw:
+                raise Problem(422, "validation_failed")
             params = parse_qs(query, keep_blank_values=True)
             return 200, encode(domain.read(op, ident, caller, params))
         body = parse(raw)

@@ -54,13 +54,27 @@ corruption and provides no authentication.
 
 ## Planning and verification
 
-The planner evaluates released versions in numeric order. A sweep of merged
-range endpoints accounts for overlapping ranges once per advisory. Each
-candidate is scored on all the exposures that would remain or open, including
-the original deadlines of exposures that stay open. The score uses integer
-arithmetic. It estimates risk until the next window, with extra weight for
-likelihood before exploitation and for long queues of eligible upgrades.
-The estimates affect ranking only. Summary risk uses the exact §11 weights.
+The planner sweeps released versions in numeric order, merging overlapping
+ranges before counting their weight. For every eligible installation it checks
+whether any newer release can close an exposure. It scores upgrades on the
+exposures they remove, retain and introduce, including the original deadlines
+of retained exposures. Among identical advisory sets it prefers the newest
+release.
+
+When many releases have conflicting advisory ranges, checking every possible
+deadline combination can exceed the request budget. For more than 64 versions
+from the current one onward, the planner can narrow the search to the lowest
+base-risk fixes plus a low-risk choice from each of 16 sections of the release
+history. It still checks every installation for a possible fix. This can miss
+a better destination when deployment-specific deadlines change the ranking.
+
+The policy projects risk to the next maintenance window, with more weight on
+risk per day when demand exceeds capacity. It uses integer arithmetic and
+estimates the pre-exploitation multiplier as one plus likelihood divided by
+1,000. This forecast affects ranking only. Summary risk uses the exact §11
+weights. When the remaining fixes would increase projected risk, the planner
+prefers eligible preventive upgrades that introduce no new known exposure.
+It fills any remaining slots while a further fix is possible.
 
 Run the following checks from this directory with Python 3.12. The tests use
 temporary databases and loopback HTTP. No running service is needed.
@@ -68,6 +82,7 @@ temporary databases and loopback HTTP. No running service is needed.
 ```sh
 python -B -m unittest discover -v
 python -B comparison.py --seeds 3
+python -B check_limits.py --days 180
 ```
 
 The comparison applies each day's plan through scans and sums the resulting
@@ -77,3 +92,10 @@ publication bursts, overlapping risks and the reliability of likelihood
 estimates. They measure policy tradeoffs on generated inputs. Future
 publications, scans, exploitation and available slots are unknown to the
 planner, so a lower loss on every possible quarter cannot be guaranteed.
+
+The optional scale run takes several minutes. It creates 300 deployments,
+3,000 releases and 600 advisories, runs full scans and 1,000-slot plans, then
+rescans upgraded deployments. It compares the restored summary, first page
+of exposures, selected retries and complete export after import and restart.
+These timings cover application work and local SQLite recovery. The HTTP
+contract tests separately exercise loopback transport and abrupt shutdown.
