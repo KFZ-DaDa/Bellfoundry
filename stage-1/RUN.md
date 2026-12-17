@@ -61,12 +61,15 @@ exposures they remove, retain and introduce, including the original deadlines
 of retained exposures. Among identical advisory sets it prefers the newest
 release.
 
-When many releases have conflicting advisory ranges, checking every possible
-deadline combination can exceed the request budget. For more than 64 versions
-from the current one onward, the planner can narrow the search to the lowest
-base-risk fixes plus a low-risk choice from each of 16 sections of the release
-history. It still checks every installation for a possible fix. This can miss
-a better destination when deployment-specific deadlines change the ranking.
+To avoid spending the request budget on low-priority work, the planner first
+computes a ceiling on each eligible pair's gain. It stops only if no remaining
+pair can reach the cutoff for a full plan of nonnegative gains. For conflicting
+ranges it compares destinations together in 64-bit fields of a Python integer.
+If a package has more than 32,768 release and advisory combinations, the planner
+can narrow its search to the lowest base-risk fixes plus a low-risk choice
+from each of 16 sections of the distinct advisory sets in release order. It
+still checks every installation for a possible fix. This can miss a better
+destination when deployment-specific deadlines change the ranking.
 
 The policy projects risk to the next maintenance window, with more weight on
 risk per day when demand exceeds capacity. It uses integer arithmetic and
@@ -82,6 +85,7 @@ temporary databases and loopback HTTP. No running service is needed.
 ```sh
 python -B -m unittest discover -v
 python -B comparison.py --seeds 3
+python -B check_limits.py --weekly
 python -B check_limits.py --days 180
 ```
 
@@ -93,7 +97,9 @@ estimates. They measure policy tradeoffs on generated inputs. Future
 publications, scans, exploitation and available slots are unknown to the
 planner, so a lower loss on every possible quarter cannot be guaranteed.
 
-The optional scale run takes several minutes. It creates 300 deployments,
+The weekly case gives all 9,000 installations the same maintenance window
+and tests three plans with conflicting ranges. The 180-day scale run takes
+several minutes. It creates 300 deployments,
 3,000 releases and 600 advisories, runs full scans and 1,000-slot plans, then
 rescans upgraded deployments. It compares the restored summary, first page
 of exposures, selected retries and complete export after import and restart.

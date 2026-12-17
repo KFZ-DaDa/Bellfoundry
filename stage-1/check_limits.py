@@ -27,7 +27,8 @@ def run(days):
                         for i in range(300)],
         "feed_token": "f", "ops_token": "o", "scanner_token": "s",
     }
-    assert api.handle("POST", "/_test/reset", raw=encode(setup))[0] == 204
+    status, _ = api.handle("POST", "/_test/reset", raw=encode(setup))
+    assert status == 204
     receipts = []
     sequence = 0
 
@@ -107,6 +108,61 @@ def run(days):
     print("Matched summary, first page, sampled receipts and exact archive after both recoveries.")
 
 
+def weekly():
+    """Stress one simultaneous window and many conflicting destinations."""
+    rng = random.Random(148)
+    api = Service(":memory:")
+    setup = {
+        "teams": [{"team_id": "t", "token": "team"}],
+        "deployments": [{"deployment_id": str(i), "team_id": "t",
+                         "windows": [0], "criticality": i % 5 + 1} for i in range(300)],
+        "feed_token": "f", "ops_token": "o", "scanner_token": "s",
+    }
+    status, _ = api.handle("POST", "/_test/reset", raw=encode(setup))
+    assert status == 204
+    names = [f"p{i}" for i in range(30)]
+
+    def write(path, body, role, remember=False):
+        key = str(len(api.session.archive.records))
+        status, data = api.handle("POST", path, "Bearer " + role, key, encode(body))
+        assert status in (200, 201)
+        return data
+
+    def version(i):
+        return f"1.{i}.0"
+
+    for name in names:
+        for i in range(100):
+            write("/releases", {"day": 0, "package": name, "version": version(i)}, "f")
+        for i in range(20):
+            endpoints = [0] + sorted(rng.sample(range(1, 100), 19))
+            ranges = [{"introduced": version(a), "fixed": version(b)}
+                      for a, b in zip(endpoints[::2], endpoints[1::2])]
+            if i % 2:
+                ranges[-1]["fixed"] = None
+            write("/advisories", {"day": 0, "advisory_id": f"{name}-{i}", "package": name,
+                                   "ranges": ranges, "severity": rng.randint(42, 100),
+                                   "likelihood": rng.randrange(1001)}, "f")
+    active = {}
+    for i in range(300):
+        installed = {p: version(rng.randrange(60)) for p in names}
+        active[str(i)] = installed
+        _scan(write, i // 2, str(i), installed)
+    # Leave scans unchanged to measure repeated service decisions on the
+    # same difficult inventory as its deadlines advance.
+    for day in (154, 161, 168):
+        start = perf_counter()
+        raw = write("/plans", {"day": day, "slots": 1000}, "o")
+        elapsed = perf_counter() - start
+        upgrades = json.loads(raw)["plan"]["upgrades"]
+        assert len(upgrades) == len({(u["deployment_id"], u["package"]) for u in upgrades}) == 1000
+        for item in upgrades:
+            old = active[item["deployment_id"]][item["package"]]
+            assert int(old.split(".")[1]) < int(item["version"].split(".")[1]) < 100
+        print("Weekly window on day %d, plan %.3f s" % (day, elapsed), flush=True)
+    api.journal.close()
+
+
 def _scan(write, day, did, packages, remember=False):
     body = {"day": day, "packages": [{"package": p, "version": v} for p, v in packages.items()]}
     write(f"/deployments/{did}/scans", body, "s", remember)
@@ -115,7 +171,11 @@ def _scan(write, day, did, packages, remember=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=180)
+    parser.add_argument("--weekly", action="store_true", help="run the simultaneous-window stress case")
     args = parser.parse_args()
     if not 1 <= args.days <= 180:
         parser.error("days must be in [1, 180]")
-    run(args.days)
+    if args.weekly:
+        weekly()
+    else:
+        run(args.days)

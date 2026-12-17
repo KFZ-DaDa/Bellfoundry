@@ -2,7 +2,9 @@
 
 from bisect import bisect_left
 from collections import defaultdict
+from heapq import heappush, heapreplace
 from itertools import islice
+from sys import byteorder
 
 from domain import fix_by, version_key
 
@@ -43,6 +45,7 @@ class _Catalog:
         self._order = None
         self._weights = {0: 0}
         self._neutral = {}
+        self._matrix = None
         for i, a in enumerate(advisories):
             spans = _intervals(keys, a["ranges"])
             severity = a["severity"]
@@ -69,9 +72,13 @@ class _Catalog:
         # strictly newer release can close that exposure.
         self.can_close = [0] * n
         self.ideal = [None] * n
+        self.after_min = [0] * n
         latest = {}
         common = -1
+        cheapest = self.cost[-1]
         for i in reversed(range(n)):
+            self.after_min[i] = cheapest
+            cheapest = min(cheapest, self.cost[i])
             self.can_close[i] = self.masks[i] & ~common
             # If one release has only the exposures every newer choice
             # shares, it is optimal for every deployment and opening date.
@@ -86,6 +93,12 @@ class _Catalog:
         idx = self.indices[version]
         if not self.can_close[idx]:
             return None
+        # In the common case with conflicting ranges we can score all
+        # destinations at once, using a small packed matrix per package.
+        if self.ideal[idx] is None and len(self.versions) * len(self.terms) <= 32768:
+            if self._matrix is None:
+                self._matrix = _Scores(self)
+            return self._matrix.best(self, idx, opened, gap)
         # Only deadlines on exposures that can close can affect the gain.
         # Installations sharing these inputs have identical choices.
         profile = idx, gap
@@ -108,39 +121,15 @@ class _Catalog:
         # Every newly opened exposure stays within its deadline until at
         # least the next window (gap <= 7). Only *retained* exposures can
         # have an older deadline. Add the extra 4x for those days.
-        before = self.cost[idx] * gap
-        adjustment = None
         ideal = self.ideal[idx]
-        if ideal is None and len(self.versions) - idx > 64:
+        if ideal is None:
             return self._wide_choice(idx, gap, terms, days)
-        for (_, lifetime, weight, spans, _), opened in zip(terms, days):
+        gain = gap * (self.cost[idx] - self.cost[ideal])
+        for (_, lifetime, weight, _, _), opened in zip(terms, days):
             overdue = min(gap, self.day + gap - 1 - opened - lifetime)
-            if overdue <= 0:
-                continue
-            extra = 4 * overdue * weight
-            before += extra
-            if ideal is None:
-                if adjustment is None:
-                    adjustment = [0] * (len(self.versions) + 1)
-                for start, end in spans:
-                    adjustment[start] += extra
-                    adjustment[end] -= extra
-        if ideal is not None:
-            return self.versions[ideal], before - gap * self.cost[ideal]
-
-        # Some upgrades introduce other advisories. Minimize the entire
-        # residual risk, not just the weight of a single fixed advisory.
-        current = self.masks[idx]
-        residual = 0 if adjustment is None else sum(adjustment[:idx + 1])
-        best = None
-        for j in range(idx + 1, len(self.versions)):
-            if adjustment is not None:
-                residual += adjustment[j]
-            if current & ~self.masks[j]:
-                rank = (gap * self.cost[j] + residual, self.masks[j].bit_count(), -j)
-                if best is None or rank < best:
-                    best = rank
-        return self.versions[-best[2]], before - best[0]
+            if overdue > 0:
+                gain += 4 * overdue * weight
+        return self.versions[ideal], gain
 
     def _wide_choice(self, idx, gap, terms, days):
         """Bound work when many releases have conflicting advisory ranges.
@@ -205,12 +194,68 @@ class _Catalog:
         return self.versions[j], j - idx
 
 
-def _candidates(domain, day, *, likelihood=1, windows=True, catalogs=None):
+class _Scores:
+    """Score every release together with exact integer arithmetic.
+
+    Each 64-bit field holds, high to low, an exclusion bit, the cost,
+    the exposure count (10 bits) and the reverse release index (12 bits).
+    Even 600 exploited, overdue advisories over seven days cost at most
+    600 * 100 * 10000 * 5 * 7 < 2**35. No carry can cross fields.
+    """
+
+    def __init__(self, catalog):
+        n = len(catalog.masks)
+        self.ones = ((1 << (64 * n)) - 1) // ((1 << 64) - 1)
+        self.base = sum(cost << (64 * i) for i, cost in enumerate(catalog.cost))
+        self.ties = sum(((mask.bit_count() << 12) | (4095 - i)) << (64 * i)
+                        for i, mask in enumerate(catalog.masks))
+        self.coverage = []
+        self.penalty = []
+        self.profiles = {}
+        for name, lifetime, cost, spans, _ in catalog.terms:
+            covered = 0
+            for a, b in spans:
+                covered |= (1 << (64 * b)) - (1 << (64 * a))
+            covered &= self.ones
+            self.coverage.append(covered)
+            self.penalty.append((name, lifetime, cost, covered * cost))
+
+    def best(self, catalog, idx, opened, gap):
+        profile = self.profiles.get(idx)
+        if profile is None:
+            # Exclude older releases and releases retaining every fixable
+            # exposure. Unavoidable exposures cancel in every comparison.
+            excluded, terms = self.ones, []
+            bits = catalog.can_close[idx]
+            while bits:
+                bit = bits & -bits
+                bits ^= bit
+                i = bit.bit_length() - 1
+                excluded &= self.coverage[i]
+                terms.append(self.penalty[i])
+            excluded |= self.ones & ((1 << (64 * (idx + 1))) - 1)
+            profile = (excluded << 63) | self.ties, terms
+            self.profiles[idx] = profile
+
+        flags, terms = profile
+        end = catalog.day + gap - 1
+        before = catalog.cost[idx] * gap
+        after = self.base * gap
+        for name, lifetime, weight, retained in terms:
+            count = end - lifetime - opened[name]
+            if count > 0:
+                extra = 4 * min(count, gap)
+                before += weight * extra
+                after += retained * extra
+        raw = ((after << 22) | flags).to_bytes(8 * len(catalog.masks), byteorder)
+        winner = min(memoryview(raw).cast("Q"))
+        return catalog.versions[4095 - (winner & 4095)], before - (winner >> 22)
+
+
+def _eligible(domain, day, catalogs, likelihood, windows):
     advisories = defaultdict(list)
     for a in domain.advisories.values():
         advisories[a["package"]].append(a)
-    if catalogs is None:
-        catalogs = {}
     for did, dep in domain.deployments.items():
         opened = domain.exposures[did]
         if not opened or day % 7 not in dep["windows"]:
@@ -221,27 +266,54 @@ def _candidates(domain, day, *, likelihood=1, windows=True, catalogs=None):
                 continue
             if name not in catalogs:
                 catalogs[name] = _Catalog(domain.releases[name], advisories[name], day, likelihood)
-            target = catalogs[name].best(version, opened, gap)
-            if target is not None:
-                upgrade, gain = target
-                yield did, name, upgrade, gain * dep["criticality"], gap
+            cat = catalogs[name]
+            idx = cat.indices[version]
+            if cat.can_close[idx]:
+                yield did, name, version, dep["criticality"], gap
+
+
+def _candidates(domain, day, *, likelihood=1, windows=True):
+    """Exhaustive pair ranking for the immediate-loss comparison."""
+    catalogs = {}
+    for did, name, version, criticality, gap in _eligible(domain, day, catalogs, likelihood, windows):
+        target, gain = catalogs[name].best(version, domain.exposures[did], gap)
+        yield did, name, target, gain * criticality, gap
 
 
 def choose(domain, day, slots):
     if not slots:
         return []
     catalogs = {}
-    jobs = list(_candidates(domain, day, catalogs=catalogs))
+    eligible = list(_eligible(domain, day, catalogs, 1, True))
     # Project the risk until the next eligible day. When the queue is long
     # everyone may wait longer, so lean more heavily on risk per day.
-    excess = max(0, len(jobs) - slots)
-
-    def priority(job):
-        did, name, _, gain, gap = job
-        # 420 is a common multiple of all possible gaps, 1 through 7.
-        return -gain * (slots * gap + excess) * (420 // gap), did, name
-
-    jobs.sort(key=priority)
+    excess = max(0, len(eligible) - slots)
+    # 420 is a common multiple of all possible gaps, 1 through 7.
+    factor = [0] + [(slots * gap + excess) * (420 // gap) for gap in range(1, 8)]
+    bounds = []
+    for did, name, version, criticality, gap in eligible:
+        cat = catalogs[name]
+        idx = cat.indices[version]
+        # A job cannot remove more than the current cost (at most 5x
+        # overdue), less the cheapest base cost of any newer release.
+        multiplier = 5 if cat.can_close[idx] & cat.potentially_due[gap] else 1
+        upper = (multiplier * cat.cost[idx] - cat.after_min[idx]) * gap * criticality
+        bounds.append((-upper * factor[gap], did, name, version, criticality, gap))
+    bounds.sort()
+    jobs, top = [], []
+    for bound, did, name, version, criticality, gap in bounds:
+        # A strict inequality preserves the deterministic ID tie break.
+        if len(top) == slots and top[0] >= 0 and -bound < top[0]:
+            break
+        target, gain = catalogs[name].best(version, domain.exposures[did], gap)
+        gain *= criticality
+        score = gain * factor[gap]
+        if len(top) < slots:
+            heappush(top, score)
+        elif score > top[0]:
+            heapreplace(top, score)
+        jobs.append((did, name, target, gain, gap))
+    jobs.sort(key=lambda j: (-j[3] * factor[j[4]], j[0], j[1]))
     if jobs and jobs[min(slots, len(jobs)) - 1][3] < 0:
         jobs = _avoid_harm(domain, day, slots, jobs, catalogs)
     return [{"deployment_id": d, "package": p, "version": v}

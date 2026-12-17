@@ -4,7 +4,7 @@ import random
 from types import SimpleNamespace
 import unittest
 
-from planner import _Catalog, choose
+from planner import _Catalog, _candidates, choose
 
 
 def _v(i):
@@ -96,6 +96,8 @@ class PlannerTests(unittest.TestCase):
         # could omit this one release, but the pair still requires a slot.
         ads = [_advisory("old", [(None, 153), (154, None)], 70),
                _advisory("new", [(153, 154)], 100, exploited=True)]
+        for i in range(20):
+            ads.append(_advisory(i, [(3000 + i, None)], 50))
         table = _Catalog([_v(i) for i in range(3000)], ads, 90, 1)
         self.assertEqual(table.best(_v(0), {"old": 1}, 7),
                          (_v(153), 7 * (350000 - 1000000)))
@@ -106,6 +108,36 @@ class PlannerTests(unittest.TestCase):
         table = _Catalog([_v(i) for i in range(260)], ads, 100, 1)
         self.assertEqual(table.best(_v(0), {"a": 1, "b": 100}, 7), (_v(259), 480000 * 7))
         self.assertEqual(table.best(_v(0), {"a": 100, "b": 1}, 7), (_v(99), 410000 * 7))
+
+    def test_priority_bound_keeps_every_winner_and_tie_break(self):
+        rng = random.Random(310)
+        ads = {}
+        names = ("a", "b", "c")
+        for p in names:
+            for i in range(10):
+                ident = p + str(i)
+                spans = [(None, 3 + 6 * i), (6 + 6 * i, None)]
+                ads[ident] = dict(_advisory(ident, spans, rng.randint(35, 100),
+                                            rng.randint(0, 1000), i % 4 == 0), package=p)
+        state = SimpleNamespace(advisories=ads, exposures={}, deployments={},
+                                releases={p: {_v(i) for i in range(100)} for p in names})
+        for i in reversed(range(48)):
+            did = f"d{i}"
+            state.deployments[did] = {"packages": {p: _v(0) for p in names},
+                                      "windows": [0] if i % 2 else [0, 2],
+                                      "criticality": i % 5 + 1}
+            age = rng.choice((0, 7, 28, 35, 90, 100))
+            state.exposures[did] = {aid: 112 - age for aid in ads}
+        jobs = list(_candidates(state, 112))
+        self.assertEqual(len(jobs), 144)
+        for slots in (1, 2, 15, 59, 101, 144, 1000):
+            def priority(job):
+                did, name, _, gain, gap = job
+                factor = slots * gap + max(0, len(jobs) - slots)
+                return -gain * factor * (420 // gap), did, name
+            expected = [{"deployment_id": d, "package": p, "version": v}
+                        for d, p, v, _, _ in sorted(jobs, key=priority)[:slots]]
+            self.assertEqual(choose(state, 112, slots), expected)
 
     def test_prevention_is_eligible_and_does_not_hide_required_closures(self):
         ads = [_advisory(1, [(None, 1)], 20), _advisory(2, [(1, None)], 99, exploited=True)]
