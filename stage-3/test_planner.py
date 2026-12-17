@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 
 from domain import version_key
-from planner import _Bids, _Catalog, _intervals, _pack, _total, _unpack, choose
+from planner import _Bids, _Catalog, _factor, _intervals, _pack, _profits, _total, _unpack, choose
 
 
 def _v(i):
@@ -119,6 +119,9 @@ class PlannerTests(unittest.TestCase):
                     return (weighted << 10) + len(memberships[v])
 
                 scores = {v: cost(i) - cost(v) for v in range(i + 1, n) if v not in yanked}
+                sparse = _profits(cat, i, sum(1 << v for v in scores), opened[did], day, gap,
+                                  _factor(criticality, urgency, gap))
+                self.assertEqual(sparse, scores)
                 best = max(scores, key=lambda v: (scores[v], v))
                 self.assertEqual((bids.winners[k], bids.savings[k]), (best, scores[best]))
                 if eco != "plain":

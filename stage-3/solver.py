@@ -102,27 +102,6 @@ class Releases:
         return self._closing[active] & (-2 << i)
 
 
-def _supports(n, m, forward, reverse):
-    """For each of n versions, all compatible versions of its m-version peer.
-
-    Sweep the reverse ranges. One event per endpoint avoids a Cartesian
-    product of release lists, including for very wide catalogs.
-    """
-    events = [0] * (n + 1)
-    allowed = (1 << m) - 1
-    for j, (start, stop) in reverse.items():
-        allowed ^= 1 << j
-        events[start] ^= 1 << j
-        events[stop] ^= 1 << j
-    rows = []
-    for i in range(n):
-        allowed ^= events[i]
-        rows.append(allowed)
-    for i, (start, stop) in forward.items():
-        rows[i] &= (1 << stop) - (1 << start)
-    return rows
-
-
 class Network:
     """Compatibility shared by all installations of this feed revision."""
 
@@ -135,28 +114,83 @@ class Network:
                      for p, releases in state.releases.items()}
         self.lines = lines
         self.needs = {p: {} for p in lines}
+        self.absent = dict.fromkeys(lines, 0)
         self.links = {p: {} for p in lines}
-        limits = defaultdict(dict)
+        # One global bit per release. conflicts[p][i] marks every release
+        # incompatible with that version, across all its neighbors at once.
+        # Set outbound exclusions directly and sweep incoming range endpoints.
+        self.offsets, self.names = {}, []
+        self.conflicts, events = {}, {}
+        for p, line in lines.items():
+            self.offsets[p] = len(self.names)
+            self.names.extend([p] * len(line.keys))
+            self.conflicts[p] = [0] * len(line.keys)
+            events[p] = [0] * (len(line.keys) + 1)
         for p, versions in getattr(state, "requirements", {}).items():
             if p not in lines:
                 continue
             needs = self.needs[p]
             for key, requirements in versions.items():
                 i = lines[p].index[key]
+                release = 1 << (self.offsets[p] + i)
                 for q, low, high in requirements:
+                    if q not in lines:
+                        self.absent[p] |= 1 << i
+                        continue
                     needs[q] = needs.get(q, 0) | (1 << i)
-                    if q in lines:
-                        span = _span(lines[q].keys, low, high)
-                        if span != (0, len(lines[q].keys)):
-                            limits[p, q][i] = span
-        for p, q in limits:
-            if q in self.links[p]:
-                continue
-            n, m = len(lines[p].keys), len(lines[q].keys)
-            forward, reverse = limits[p, q], limits.get((q, p), {})
-            self.links[p][q] = _supports(n, m, forward, reverse)
-            self.links[q][p] = _supports(m, n, reverse, forward)
+                    start, stop = _span(lines[q].keys, low, high)
+                    n = len(lines[q].keys)
+                    if start == 0 and stop == n:
+                        continue
+                    self.links[p][q] = self.offsets[q]
+                    self.links[q][p] = self.offsets[p]
+                    outside = ((1 << n) - 1) ^ ((1 << stop) - (1 << start))
+                    self.conflicts[p][i] |= outside << self.offsets[q]
+                    events[q][0] ^= release
+                    events[q][start] ^= release
+                    events[q][stop] ^= release
+        for p, rows in self.conflicts.items():
+            active = 0
+            for i in range(len(rows)):
+                active ^= events[p][i]
+                rows[i] |= active
         self._sites = {}
+        self._layouts = {}
+        self.common = {}
+
+    def layout(self, packages):
+        """Share package-presence checks across different versions of a stack."""
+        names = tuple(packages)
+        known = self._layouts.get(names)
+        if known is not None:
+            return known
+        allowed, edges = {}, {}
+        for p in names:
+            mask = self.lines[p].live & ~self.absent[p]
+            for q, required in self.needs[p].items():
+                if q not in packages:
+                    mask &= ~required
+            allowed[p] = mask
+            edges[p] = [(q, offset) for q, offset in self.links[p].items() if q in packages]
+        self._layouts[names] = allowed, edges
+        return allowed, edges
+
+    def representatives(self, p):
+        """Group targets with identical constraints and advisory memberships.
+
+        Every site that can reach a member can also reach its newest member.
+        Using the same representative everywhere preserves slot sharing.
+        This is for ranking only. Replay must consider even an older prepaid
+        member, so the exact search always uses the uncompressed domains.
+        """
+        line = self.lines[p]
+        groups = {}
+        needs = self.needs[p].values()
+        for j in bits(line.live & ~self.absent[p]):
+            signature = (line.masks[j], self.conflicts[p][j],
+                         tuple(bool(required & (1 << j)) for required in needs))
+            groups.setdefault(signature, []).append(j)
+        return {items[-1]: items for items in groups.values()}
 
     def site(self, packages):
         key = tuple(sorted((p, self.lines[p].position(v)) for p, v in packages.items()))
@@ -172,49 +206,115 @@ class Installation:
         self.lines = network.lines
         self.here = here
         self.current = {p: 1 << i for p, i in here.items()}
-        self.edges = {}
-        self.domains = {}
+        self.offsets, self.conflicts = network.offsets, network.conflicts
+        self.common = network.common
+        self.running = self.blocked = 0
         for p, i in here.items():
-            choices = self.lines[p].live & (-2 << i)
-            for q, required in network.needs[p].items():
-                if q not in here:
-                    choices &= ~required
-            self.domains[p] = choices | self.current[p]
-            self.edges[p] = [(q, rows) for q, rows in network.links[p].items() if q in here]
+            self.running |= 1 << (self.offsets[p] + i)
+            self.blocked |= self.conflicts[p][i]
+        allowed, self.edges = network.layout(here)
+        self.domains = {p: (allowed[p] & (-2 << i)) | self.current[p] for p, i in here.items()}
 
         # An immovable neighbor constrains upgrades, never the current scan.
         locked = [p for p in here if self.domains[p] == self.current[p]]
+        if not locked:
+            return
         while locked:
             p = locked.pop()
-            for q, rows in self.edges[p]:
+            blocked = self.conflicts[p][here[p]]
+            for q, offset in self.edges[p]:
                 if self.domains[q] != self.current[q]:
-                    self.domains[q] &= rows[here[p]] | self.current[q]
+                    self.domains[q] &= ~(blocked >> offset) | self.current[q]
                     if self.domains[q] == self.current[q]:
                         locked.append(q)
-        self.edges = {p: [(q, rows) for q, rows in edges if self.domains[q] != self.current[q]]
+        self.edges = {p: [(q, offset) for q, offset in edges if self.domains[q] != self.current[q]]
                       for p, edges in self.edges.items()}
-        self.links = network.links
 
     def remaining(self, fixed):
         """Exclude existing upgrades and enforce their incident requirements."""
         if not fixed:
             return self.domains
-        domains = self.domains.copy()
-        for p in fixed:
-            del domains[p]
+        blocked = 0
         for p, j in fixed.items():
-            for q, rows in self.edges[p]:
-                if q in domains:
-                    domains[q] &= rows[j]
-        return domains
+            blocked |= self.conflicts[p][j]
+        return {p: mask & ~(blocked >> self.offsets[p])
+                for p, mask in self.domains.items() if p not in fixed}
 
-    def singles(self, domains, p):
+    def singles(self, domains, p, targets=-1):
         """Destinations possible without moving any further neighbor."""
-        choices = domains[p] & ~self.current[p]
-        for q, _ in self.edges[p]:
-            if q in domains:
-                choices &= self.links[q][p][self.here[q]]
-        return choices
+        blocked = self.blocked
+        if len(domains) != len(self.domains):
+            blocked = 0
+            for q in domains:
+                blocked |= self.conflicts[q][self.here[q]]
+        return domains[p] & targets & ~self.current[p] & ~(blocked >> self.offsets[p])
+
+    def _assign(self, domains, forced, p, j):
+        """Propagate one upgrade, retaining only unassigned packages."""
+        child = domains.copy()
+        del child[p]
+        pending = forced - {p}
+        blocked = self.conflicts[p][j]
+        for q, offset in self.edges[p]:
+            if q in child:
+                child[q] &= ~(blocked >> offset)
+                if not child[q]:
+                    return None
+                if not child[q] & self.current[q]:
+                    pending.add(q)
+        return child, pending
+
+    def bundles(self, choices, gains, slots, limit):
+        """Enumerate profitable changes in a component for the ranking pass.
+
+        A useful set must contain some individually profitable change. Start
+        with these in order, then move any neighbors forced by that decision.
+        Try further profitable changes even if the first set lost money,
+        since they can share an expensive prerequisite. Only this optional
+        optimization pass has a work limit.
+        """
+        order = {p: sorted(row, key=lambda j: (row[j], j), reverse=True)
+                 for p, row in gains.items()}
+        roots = sorted((-gains[p][v[0]], p) for p, v in order.items() if gains[p][v[0]] > 0)
+        roots = [p for _, p in roots]
+        picked = {}
+
+        def visit(domains, forced, start, score):
+            nonlocal limit
+            left = slots - len(picked)
+            if not forced:
+                if score > 0:
+                    yield score, picked.copy()
+                if not left:
+                    return
+                candidates = roots[start:]
+            else:
+                if len(forced) > left:
+                    return
+                candidates = (min(forced, key=lambda x: (domains[x].bit_count(), x)),)
+            for p in candidates:
+                if not forced:
+                    start += 1
+                if p not in domains:
+                    continue
+                options = order[p]
+                if forced and domains[p].bit_count() == 1:
+                    options = (domains[p].bit_length() - 1,)
+                for j in options:
+                    if not forced and gains[p][j] <= 0:
+                        break
+                    if not (domains[p] >> j) & 1:
+                        continue
+                    if limit <= 0:
+                        return
+                    limit -= 1
+                    branch = self._assign(domains, forced, p, j)
+                    if branch:
+                        picked[p] = j
+                        yield from visit(*branch, start, score + gains[p][j])
+                        del picked[p]
+
+        yield from visit(choices, set(), 0, 0)
 
     def find(self, domains, p, targets, paid, spare, *, max_changes=None):
         """Find an extension upgrading p to a member of targets, or prove none.
@@ -232,14 +332,49 @@ class Installation:
             return None
         if max_changes is None:
             max_changes = len(domains)
-        one = self.singles(domains, p) & targets
+        one = self.singles(domains, p, targets)
         if one:
             return {p: next(bits(one & paid.get(p, 0) or one))}
         if max_changes < 2 or (spare < 2 and not paid):
             return None
         initial = domains.copy()
         initial[p] = targets
-        return self._search(initial, {p}, paid, spare, max_changes, {})
+        # Even before choosing an exact version, a neighbor must move if
+        # *none* of these versions can coexist with its current one. Closing
+        # this implication transitively catches long cycles with too few
+        # slots in one pass instead of trying every destination separately.
+        forced = {p}
+        queue = [p]
+        due = int(not (targets & paid.get(p, 0)))
+        for x in queue:
+            key = x, initial[x]
+            unavoidable = self.common.get(key)
+            if unavoidable is None:
+                unavoidable = -1
+                for j in bits(initial[x]):
+                    unavoidable &= self.conflicts[x][j]
+                    if not unavoidable:
+                        break
+                if len(self.common) < 8192:
+                    self.common[key] = unavoidable
+            must_move = unavoidable & self.running
+            if not must_move:
+                continue
+            if (not paid and len(domains) == len(self.domains)
+                    and must_move.bit_count() >= min(spare, max_changes)):
+                return None
+            for q, offset in self.edges[x]:
+                if q in forced or q not in initial or not (must_move >> offset) & self.current[q]:
+                    continue
+                initial[q] &= ~self.current[q]
+                if not initial[q]:
+                    return None
+                forced.add(q)
+                queue.append(q)
+                due += not (initial[q] & paid.get(q, 0))
+                if due > spare or len(forced) > max_changes:
+                    return None
+        return self._search(initial, forced, paid, spare, max_changes, {})
 
     def _search(self, domains, forced, paid, spare, left, dead):
         if len(forced) > left:
@@ -255,31 +390,24 @@ class Installation:
             choices = free
         for batch, cost in ((free, 0), (choices & ~free, 1)):
             for j in bits(batch):
-                child = domains.copy()
-                del child[p]
-                pending = forced - {p}
-                for q, rows in self.edges[p]:
-                    if q in child:
-                        child[q] &= rows[j]
-                        if not child[q]:
-                            break
-                        if not child[q] & self.current[q]:
-                            pending.add(q)
-                else:
-                    if not pending:
-                        return {p: j}
-                    # Different versions with identical effects leave exactly
-                    # the same subproblem. Bound cache space, never the proof.
-                    key = tuple(child.items())
-                    budget = spare - cost
-                    if dead.get(key, -1) >= budget:
-                        continue
-                    result = self._search(child, pending, paid, budget, left - 1, dead)
-                    if result is not None:
-                        result[p] = j
-                        return result
-                    if len(dead) < 4096:
-                        dead[key] = budget
+                branch = self._assign(domains, forced, p, j)
+                if not branch:
+                    continue
+                child, pending = branch
+                if not pending:
+                    return {p: j}
+                # Different versions with identical effects leave exactly
+                # the same subproblem. Bound cache space, never the proof.
+                key = tuple(child.items())
+                budget = spare - cost
+                if dead.get(key, -1) >= budget:
+                    continue
+                result = self._search(child, pending, paid, budget, left - 1, dead)
+                if result is not None:
+                    result[p] = j
+                    return result
+                if len(dead) < 4096:
+                    dead[key] = budget
         return None
 
     def extension(self, fixed, paid, spare):
