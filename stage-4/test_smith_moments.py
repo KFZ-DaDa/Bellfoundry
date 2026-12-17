@@ -124,6 +124,25 @@ class Moments(Checks):
         self.scan(3, 1)
         self.assertEqual(self.row()["opened_day"], 4)
 
+    def test_shared_inventory_refreshes_revised_matches_before_plan_or_acceptance(self):
+        for name in ("q", "r"):
+            self.post("releases", 0, package=name, version="0.0.1")
+        bundle = packages(p="0.0.1", q="0.0.1", r="0.0.1")
+        self.post("advisories", 0, **dict(advisory(), ranges=ranges(2)))
+        self.post("advisories", 0, **advisory("B", "q"))
+        self.post("scans", 1, "a", packages=bundle)
+        self.post("amendments", 2, "A", ranges=ranges(1))
+        self.post("scans", 3, "b", packages=bundle)
+        self.post("acceptances", 3, "north", deployment_id="b", advisory_id="A", until=5)
+        self.post("scans", 4, "a", packages=bundle)
+        self.assertEqual(self.state.exposures["a"], {"A": 2, "B": 1})
+        self.assertEqual(self.state.exposures["b"], {"A": 3, "B": 3})
+        self.post("withdrawal", 4, "A")
+        self.post("scans", 4, "b", packages=bundle)
+        with self.refused(409, "not_exposed"):
+            self.post("acceptances", 4, "north", deployment_id="b", advisory_id="A", until=8)
+        self.assertEqual(self.state.exposures["b"], {"B": 3})
+
     def test_overlapping_acceptances_follow_the_pair_across_reopening(self):
         self.post("advisories", 0, **advisory(severity=90))
         pair = dict(deployment_id="a", advisory_id="A")

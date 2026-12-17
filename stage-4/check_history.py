@@ -2,7 +2,8 @@
 
 Save the live results before advancing each day. Revisit exactly those reads
 in a permuted order after transfer and restart. No reference server or
-external data is needed. Pass --parallel for a separate loopback HTTP probe.
+external data is needed. Pass --late to include corrections, risk decisions
+and revisions, or --parallel for a separate loopback HTTP probe.
 """
 
 import argparse
@@ -18,7 +19,7 @@ from server import Service
 from storage import encode
 
 
-def run(days):
+def run(days, late=False):
     api = Service(":memory:")
     ids = [f"fleet-{i:03}" for i in range(300)]
     names = [f"unit-{i:02}" for i in range(30)]
@@ -64,7 +65,15 @@ def run(days):
     start = perf_counter()
     for day in range(days):
         for k in range(3):
-            send(f"/advisories/notice-{day * 3 + k:03}/exploited", {"day": day})
+            flag = {"day": day}
+            if late:
+                flag["since"] = max(0, day - k * 7 - 1)
+            send(f"/advisories/notice-{day * 3 + k:03}/exploited", flag)
+        if late:
+            # Coverage goes away, then returns before the day ends.
+            path = f"/advisories/notice-{day:03}/amendments"
+            send(path, dict(day=day, ranges=[dict(introduced="2", fixed=None)]))
+            send(path, dict(day=day, severity=91, ranges=[dict(introduced=None, fixed="1.99")]))
         for i, did in enumerate(ids):
             index = (7 * i + 11 * day) % 99
             if (day + i) % 31 == 0:
@@ -72,32 +81,53 @@ def run(days):
                      dict(day=day, criticality=1 + ((i + day) // 31) % 5), "o")
                 send(f"/deployments/{did}/scans", dict(day=day, packages=[]), "s")
             send(f"/deployments/{did}/scans", dict(day=day, packages=inventories[index]), "s")
+            if late and (i + day) % 10 == 0:
+                send("/acceptances", dict(day=day, until=day + 9, deployment_id=did,
+                                          advisory_id=f"notice-{(i + 13 * day) % 600:03}"), "o")
+                backfill = max(0, day - 14)
+                # Leave the saved deployment lookup unchanged. It lacks
+                # the known parameter of exposure and summary lookups.
+                if day and i != (backfill * 37) % 300:
+                    send(f"/deployments/{did}/scans", dict(day=backfill, packages=[]), "s")
         page = f"/exposures?limit=500&ecosystem=heron&after={ids[day % 297]}/notice-455"
         paths = ["/summary", page, f"/deployments/{ids[(day * 37) % 300]}"]
         snapshot = [read(path) for path in paths]
         assert json.loads(snapshot[0])["open_exposures"] == 180000
         assert len(json.loads(snapshot[1])["exposures"]) == 500
-        answers.append([(path, sha256(data).digest()) for path, data in zip(paths, snapshot)])
+        queries = [path + ("&" if "?" in path else "?") + f"as_of={day}"
+                   for path in paths]
+        if late:
+            queries[:2] = [q + f"&known={day}" for q in queries[:2]]
+        answers.append([(q, sha256(data).digest()) for q, data in zip(queries, snapshot)])
     print(f"{serial:,} writes in {perf_counter() - start:.2f} s over {days} days, "
           "300 deployments, 3,000 releases, 180,000 open exposures", flush=True)
     start = perf_counter()
     blob = read("/_test/export")
     print(f"Export {perf_counter() - start:.3f} s, {len(blob):,} bytes", flush=True)
+    if late:
+        for reads in answers:
+            for path, _ in reads[:2]:
+                corrected = path.partition("&known=")[0]
+                reads.append((corrected, sha256(read(corrected)).digest()))
+        if days > 1:
+            assert answers[0][0][1] != answers[0][3][1]
 
     def verify(label):
         assert read("/_test/export") == blob
         order = list(range(days))
         Random(1459).shuffle(order)
-        elapsed = [[], [], []]
+        elapsed = [[] for _ in answers[0]]
         for day in order:
             for i, (path, digest) in enumerate(answers[day]):
                 start = perf_counter()
-                data = read(path + ("&" if "?" in path else "?") + f"as_of={day}")
+                data = read(path)
                 elapsed[i].append((perf_counter() - start) * 1000)
                 assert sha256(data).digest() == digest, (day, path)
         times = [f"{name} {median(v):.2f}/{max(v):.2f}"
-                 for name, v in zip(("summary", "page", "deployment"), elapsed)]
-        print(f"{label} matched {days * 3} reads, median/max ms, " + ", ".join(times), flush=True)
+                 for name, v in zip(("summary", "page", "deployment", "revised summary", "revised page"),
+                                    elapsed)]
+        print(f"{label} matched {days * len(elapsed)} reads, median/max ms, " + ", ".join(times),
+              flush=True)
 
     verify("Live")
     api.journal.close()
@@ -207,6 +237,7 @@ def parallel():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", default=180, type=int)
+    parser.add_argument("--late", action="store_true", help="exercise stage 4 historical revisions")
     parser.add_argument("--parallel", action="store_true", help="run three 50-client HTTP batches")
     args = parser.parse_args()
     if not 1 <= args.days <= 180:
@@ -214,4 +245,4 @@ if __name__ == "__main__":
     if args.parallel:
         parallel()
     else:
-        run(args.days)
+        run(args.days, args.late)

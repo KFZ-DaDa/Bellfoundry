@@ -272,9 +272,12 @@ class Domain:
         self._freezes = defaultdict(list)
         self.advisories = {}
         self.acceptances = {}
-        self.exposures = self.history.exposures
         self._planned = set()
         self._ordered_ids = sorted(self.deployments)
+
+    @property
+    def exposures(self):
+        return self.history.all_openings()
 
     def caller(self, token):
         return self._callers.get(token)
@@ -367,7 +370,7 @@ class Domain:
     def _accept(self, team, body):
         did, aid = body["deployment_id"], body["advisory_id"]
         self.check_path("deployment", did, ("team", team) if team is not None else ("ops", None))
-        if aid not in self.exposures[did]:
+        if not self.history.exposed(did, aid):
             raise Problem(409, "not_exposed")
         day, until = body["day"], body["until"]
         # Start days never decrease. A shorter acceptance can never win
@@ -466,7 +469,8 @@ class Domain:
     def replay_scan(self, did, day, pairs):
         """Replay a validated scan in acceptance order, preserving its exact spellings."""
         self._install(did, day, None, tuple(pairs))
-        self.day = max(self.day, day)
+        if day > self.day:
+            self.day = day
 
     def _install(self, did, day, packages, pairs):
         dep = self.deployments[did]
@@ -584,17 +588,17 @@ class Domain:
             if did < after_dep or (caller[0] == "team" and dep["team_id"] != caller[1]):
                 continue
             log = history.by_deployment[did]
-            events, end = log.view(day, known)
-            if not end:
+            record = log.view(day, known)
+            if not record:
                 continue
-            record = events[end - 1]
             active = record.active
             if ecosystem is not None:
                 active &= history.ecosystems[ecosystem]
             if not active:
                 continue
-            openings = (self.exposures[did] if day == self.day and ecosystem is None
-                        else history.opened(events, end, active))
+            openings = (history.current(did) if day == self.day and ecosystem is None
+                        else history.opened(record, active))
+            has_acceptance = active & log.accepted(day)
             via = None
             for aid in sorted(openings):
                 if did == after_dep and aid <= after_adv:
@@ -607,7 +611,7 @@ class Domain:
                 package = package_id(self.advisories[aid])
                 opened = openings[aid]
                 deadline = fix_by(opened, history.severity_at(aid, day))
-                accepted = self.accepted_until(did, aid, day)
+                accepted = self.accepted_until(did, aid, day) if has_acceptance else None
                 rows.append({
                     "deployment_id": did, "advisory_id": aid,
                     "ecosystem": package[0], "package": package[1],

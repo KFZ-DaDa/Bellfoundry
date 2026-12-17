@@ -69,8 +69,9 @@ def _record(events, day, active, scan=None):
             common &= previous.common
             if scan is not previous.scan:
                 scan = _Scan(day, scan.pairs, previous.scan.first)
-        events.pop()
-    events.append(_Event(day, scan, active, started, common, _last_start(events)))
+        events[-1] = _Event(day, scan, active, started, common, previous.previous)
+    else:
+        events.append(_Event(day, scan, active, started, common, _last_start(events)))
 
 
 class DeploymentHistory:
@@ -116,8 +117,12 @@ class DeploymentHistory:
             i = bisect_right(self._saved, known, key=_first)
             frontier, start, suffix = self._saved[i]
             if day >= frontier - LATE_DAYS:
-                events = events[:start] + suffix
-        return events, bisect_right(events, day, key=_day)
+                end = bisect_right(suffix, day, key=_day)
+                if end:
+                    return suffix[end - 1]
+                return events[start - 1] if start else None
+        end = bisect_right(events, day, key=_day)
+        return events[end - 1] if end else None
 
     def accept(self, bit, start, until, previous):
         # The old expiry is either cancelled or precedes a new interval.
@@ -183,7 +188,8 @@ class History:
     def __init__(self, deployments):
         self.floor = 0
         self.by_deployment = {did: DeploymentHistory(dep) for did, dep in deployments.items()}
-        self.exposures = {did: {} for did in deployments}
+        self._openings = {did: {} for did in deployments}
+        self._dirty = set()
         self.ecosystems = defaultdict(int)
         self._ids = []
         self._bits = {}
@@ -270,10 +276,7 @@ class History:
             if not (before ^ matches[key]) & bit:
                 continue
             _record(events, day, before ^ bit)
-            if before & bit:
-                del self.exposures[did][aid]
-            else:
-                self.exposures[did][aid] = day
+            self._dirty.add(did)
         self._summaries.clear()
 
     def _matches_now(self, keys):
@@ -304,7 +307,8 @@ class History:
         limit = following.scan.first if following else len(self._changes)
         first = bisect_right(self._changes, day, key=_day)
         transitions = []
-        for i in range(len(self._changes) - 1, first - 1, -1):
+        end = len(self._changes) if keys else first
+        for i in range(end - 1, first - 1, -1):
             revision = self._changes[i]
             key = keys.get(revision.package)
             if key is None:
@@ -346,9 +350,19 @@ class History:
                 packages = dict(pairs)
             keys = {p: version_key(v, p[0]) for p, v in pairs}
             item = self._inventory[key] = _Inventory(pairs, packages, keys)
-        if item.revision != len(self._changes):
-            item.active = self._matches_now(item.keys)
-            item.revision = len(self._changes)
+        revision = len(self._changes)
+        if item.revision != revision:
+            # When few advisories have changed it is cheaper to refresh
+            # exactly those bits than to revisit every installed package.
+            if item.revision < 0 or revision - item.revision >= len(item.keys):
+                item.active = self._matches_now(item.keys)
+            else:
+                for change in self._changes[item.revision:]:
+                    installed = item.keys.get(change.package)
+                    if installed is not None:
+                        matches = self._matches[change.package][installed]
+                        item.active ^= (item.active ^ matches) & change.bit
+            item.revision = revision
         return item
 
     def scan(self, did, day, frontier, pairs, latest, packages):
@@ -360,23 +374,12 @@ class History:
             self._installed[did] = keys
         if day < frontier:
             self._correct(log, day, frontier, pairs, keys, active)
-            self.exposures[did] = self.opened(events, len(events), events[-1].active)
+            self._dirty.add(did)
         else:
             before = events[-1].active if events else 0
             _record(events, day, active, _Scan(day, pairs, len(self._changes)))
             if before != active:
-                # A change between affected versions is uninterrupted.
-                current = self.exposures[did]
-                if not before & active:
-                    current.clear()
-                else:
-                    closed = before & ~active
-                    while closed:
-                        bit = closed & -closed
-                        closed ^= bit
-                        del current[self._ids[bit.bit_length() - 1]]
-                if active & ~before:
-                    current.update(self._batch(day, active & ~before))
+                self._dirty.add(did)
         self._summaries.clear()
         return item.packages
 
@@ -394,8 +397,27 @@ class History:
         for day, bits in sorted(starts.items()):
             mask |= bits
             _record(events, day, mask, scan)
-        self.exposures[did] = opened.copy()
+        self._openings[did] = opened.copy()
         self._summaries.clear()
+
+    def exposed(self, did, aid):
+        events = self.by_deployment[did].events
+        return bool(events and events[-1].active & self._bits.get(aid, 0))
+
+    def current(self, did):
+        # Keep the planner's complete mapping, including accepted pairs.
+        # Repeated scans during recovery only need to refresh it once.
+        if did in self._dirty:
+            event = self.by_deployment[did].events[-1]
+            self._openings[did] = self.opened(event, event.active)
+            self._dirty.remove(did)
+        return self._openings[did]
+
+    def all_openings(self):
+        if self._dirty:
+            for did in tuple(self._dirty):
+                self.current(did)
+        return self._openings
 
     def _batch(self, day, mask):
         # A dense rollout often opens the same set at many sites.
@@ -413,10 +435,9 @@ class History:
         batches[key] = group
         return group
 
-    def opened(self, events, end, mask):
+    def opened(self, event, mask):
         """For each active bit, find the last day on which a new run began."""
         result = {}
-        event = events[end - 1]
         while mask:
             started = mask & event.started
             if started:
@@ -437,8 +458,8 @@ class History:
         weights = {0: 0}
         count = overdue = flagged = total = 0
         for log in self.by_deployment.values():
-            events, end = log.view(day, known)
-            if not end or not (active := events[end - 1].active):
+            event = log.view(day, known)
+            if not event or not (active := event.active):
                 continue
             count += active.bit_count()
             flagged += (active & exploited).bit_count()
@@ -447,7 +468,6 @@ class History:
                 continue
             # An exposure is overdue only if its latest start is strictly
             # before the cutoff. Walk backwards once across all delay groups.
-            event = events[end - 1]
             remaining, late = exposed, 0
             for cutoff, eligible in cutoffs:
                 if not remaining & eligible:
