@@ -20,6 +20,36 @@ def _advisory(i, spans, severity, likelihood=0, exploited=False):
 
 
 class PlannerTests(unittest.TestCase):
+    def test_shared_destination_scores_keep_distinct_deadlines_and_windows(self):
+        # 0 and 1 have both advisories. 2..4 retain only A, 5..7 only B.
+        # Equivalent versions must tie in favor of the last one in each set.
+        a = _advisory("A", [(None, 5)], 90)
+        b = _advisory("B", [(None, 2), (5, None)], 95)
+        catalog = _Catalog([_v(i) for i in range(8)], [a, b], 12, 1)
+        cases = [
+            ({"A": 0, "B": 12}, 1, 7, 450),
+            ({"A": 12, "B": 0}, 1, 4, 475),
+            ({"A": 6, "B": 12}, 1, 4, 95),
+            # A becomes late on day 14. Five of the seven days count 5x.
+            ({"A": 6, "B": 12}, 7, 7, 90 * (7 + 4 * 5)),
+        ]
+        for opened, gap, target, gain in cases + cases[::-1]:
+            self.assertEqual(catalog.best(_v(0), dict(opened), gap), (_v(target), 1000 * gain))
+        # Only A can be overdue when B was just published.
+        recent = _Catalog([_v(i) for i in range(8)], [a, dict(b, published_day=10)], 12, 1)
+        self.assertEqual(recent.best(_v(1), {"A": 0, "B": 10}, 1), (_v(7), 450000))
+        self.assertEqual(recent.best(_v(1), {"A": 8, "B": 12}, 1), (_v(4), 95000))
+
+    def test_repeated_advisory_set_can_have_different_newer_choices(self):
+        # Both 0 and 2 carry A and B, but only 0 can use the release at 1.
+        a = _advisory("A", [(None, 1), (2, None)], 97)
+        b = _advisory("B", [(None, 3)], 50)
+        catalog = _Catalog([_v(i) for i in range(5)], [a, b], 10, 1)
+        for _ in range(2):
+            opened = {"A": 0, "B": 0}
+            self.assertEqual(catalog.best(_v(0), opened, 1), (_v(1), 485000))
+            self.assertEqual(catalog.best(_v(2), opened, 1), (_v(4), 50000))
+
     def test_enumerated_destination_costs(self):
         rng = random.Random(125)
         for _ in range(90):
@@ -96,8 +126,10 @@ class PlannerTests(unittest.TestCase):
         # could omit this one release, but the pair still requires a slot.
         ads = [_advisory("old", [(None, 153), (154, None)], 70),
                _advisory("new", [(153, 154)], 100, exploited=True)]
-        for i in range(20):
-            ads.append(_advisory(i, [(3000 + i, None)], 50))
+        # More than 65,536 distinct set/advisory combinations force the
+        # bounded search even after repeated coverage has been compressed.
+        for i in range(300):
+            ads.append(_advisory(i, [(300 + i, 301 + i)], 50))
         table = _Catalog([_v(i) for i in range(3000)], ads, 90, 1)
         self.assertEqual(table.best(_v(0), {"old": 1}, 7),
                          (_v(153), 7 * (350000 - 1000000)))

@@ -64,8 +64,14 @@ release.
 To avoid spending the request budget on low-priority work, the planner first
 computes a ceiling on each eligible pair's gain. It stops only if no remaining
 pair can reach the cutoff for a full plan of nonnegative gains. For conflicting
-ranges it compares destinations together in 64-bit fields of a Python integer.
-If a package has more than 32,768 release and advisory combinations, the planner
+ranges it compares distinct advisory sets together in 64-bit fields of a Python
+integer. It precomputes the reward for each possible number of overdue days
+saved. Within one plan it shares calculations across versions with the same
+exposures and the same distinct newer choices. It checks opening dates and
+time to the next window for each installation, then applies criticality.
+
+If the number of distinct advisory sets across releases times the number
+of advisories for a package exceeds 65,536, the planner
 can narrow its search to the lowest base-risk fixes plus a low-risk choice
 from each of 16 sections of the distinct advisory sets in release order. It
 still checks every installation for a possible fix. This can miss a better
@@ -97,8 +103,11 @@ estimates. They measure policy tradeoffs on generated inputs. Future
 publications, scans, exploitation and available slots are unknown to the
 planner, so a lower loss on every possible quarter cannot be guaranteed.
 
-The weekly case gives all 9,000 installations the same maintenance window
-and tests three plans with conflicting ranges. The 180-day scale run takes
+The weekly check gives all 9,000 installations the same maintenance window.
+It tests three plans on varied installations, then three after fresh imports
+of a fleet with identical versions and 180,000 exploited, overdue exposures.
+The latter checks the exact order of 1,000 upgrades and a risk total of
+4,500,000,000. The 180-day scale run takes
 several minutes. It creates 300 deployments,
 3,000 releases and 600 advisories, runs full scans and 1,000-slot plans, then
 rescans upgraded deployments. It compares the restored summary, first page

@@ -108,14 +108,15 @@ def run(days):
     print("Matched summary, first page, sampled receipts and exact archive after both recoveries.")
 
 
-def weekly():
-    """Stress one simultaneous window and many conflicting destinations."""
+def weekly(identical=False):
+    """Stress one simultaneous window, including ties at full fleet size."""
     rng = random.Random(148)
     api = Service(":memory:")
     setup = {
         "teams": [{"team_id": "t", "token": "team"}],
         "deployments": [{"deployment_id": str(i), "team_id": "t",
-                         "windows": [0], "criticality": i % 5 + 1} for i in range(300)],
+                         "windows": [0], "criticality": 5 if identical else i % 5 + 1}
+                        for i in range(300)],
         "feed_token": "f", "ops_token": "o", "scanner_token": "s",
     }
     status, _ = api.handle("POST", "/_test/reset", raw=encode(setup))
@@ -135,6 +136,15 @@ def weekly():
         for i in range(100):
             write("/releases", {"day": 0, "package": name, "version": version(i)}, "f")
         for i in range(20):
+            if identical:
+                # Each advisory can be closed at exactly one different release.
+                aid = f"{name}-{i}"
+                ranges = [{"introduced": None, "fixed": version(i + 1)},
+                          {"introduced": version(i + 2), "fixed": None}]
+                write("/advisories", {"day": 0, "advisory_id": aid, "package": name,
+                                       "ranges": ranges, "severity": 100, "likelihood": 0}, "f")
+                write(f"/advisories/{aid}/exploited", {"day": 0}, "f")
+                continue
             endpoints = [0] + sorted(rng.sample(range(1, 100), 19))
             ranges = [{"introduced": version(a), "fixed": version(b)}
                       for a, b in zip(endpoints[::2], endpoints[1::2])]
@@ -145,21 +155,38 @@ def weekly():
                                    "likelihood": rng.randrange(1001)}, "f")
     active = {}
     for i in range(300):
-        installed = {p: version(rng.randrange(60)) for p in names}
+        installed = {p: version(0 if identical else rng.randrange(60)) for p in names}
         active[str(i)] = installed
-        _scan(write, i // 2, str(i), installed)
+        _scan(write, 0 if identical else i // 2, str(i), installed)
+    if identical:
+        status, snapshot = api.handle("GET", "/_test/export")
+        assert status == 200
+        expected = [{"deployment_id": d, "package": p, "version": version(20)}
+                    for d in sorted(active) for p in sorted(names)][:1000]
     # Leave scans unchanged to measure repeated service decisions on the
     # same difficult inventory as its deadlines advance.
-    for day in (154, 161, 168):
+    days = (14, 21, 28) if identical else (154, 161, 168)
+    for day in days:
+        if identical:
+            status, _ = api.handle("POST", "/_test/import", raw=snapshot)
+            assert status == 204
         start = perf_counter()
         raw = write("/plans", {"day": day, "slots": 1000}, "o")
         elapsed = perf_counter() - start
         upgrades = json.loads(raw)["plan"]["upgrades"]
+        if identical:
+            assert upgrades == expected
+            status, raw = api.handle("GET", "/summary", "Bearer o")
+            assert status == 200 and json.loads(raw) == {
+                "day": day, "open_exposures": 180000, "overdue": 180000,
+                "exploited_open": 180000, "risk": 4500000000,
+            }
         assert len(upgrades) == len({(u["deployment_id"], u["package"]) for u in upgrades}) == 1000
         for item in upgrades:
             old = active[item["deployment_id"]][item["package"]]
             assert int(old.split(".")[1]) < int(item["version"].split(".")[1]) < 100
-        print("Weekly window on day %d, plan %.3f s" % (day, elapsed), flush=True)
+        mode = "Identical" if identical else "Varied"
+        print("%s installations on day %d, plan %.3f s" % (mode, day, elapsed), flush=True)
     api.journal.close()
 
 
@@ -177,5 +204,6 @@ if __name__ == "__main__":
         parser.error("days must be in [1, 180]")
     if args.weekly:
         weekly()
+        weekly(identical=True)
     else:
         run(args.days)

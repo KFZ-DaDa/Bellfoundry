@@ -4,6 +4,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from heapq import heappush, heapreplace
 from itertools import islice
+from operator import itemgetter
 from sys import byteorder
 
 from domain import fix_by, version_key
@@ -41,7 +42,6 @@ class _Catalog:
         self.terms = []
         self.potentially_due = [0] * 8
         self._profiles = {}
-        self._answers = {}
         self._order = None
         self._weights = {0: 0}
         self._neutral = {}
@@ -93,29 +93,31 @@ class _Catalog:
         idx = self.indices[version]
         if not self.can_close[idx]:
             return None
-        # In the common case with conflicting ranges we can score all
-        # destinations at once, using a small packed matrix per package.
-        if self.ideal[idx] is None and len(self.versions) * len(self.terms) <= 32768:
+        # Score conflicting releases together on bounded catalogs.
+        if self.ideal[idx] is None and len(self._distinct) * len(self.terms) <= 65536:
             if self._matrix is None:
                 self._matrix = _Scores(self)
             return self._matrix.best(self, idx, opened, gap)
-        # Only deadlines on exposures that can close can affect the gain.
-        # Installations sharing these inputs have identical choices.
-        profile = idx, gap
-        terms = self._profiles.get(profile)
-        if terms is None:
-            terms = []
+        # Equal current advisory sets and identical newer choices have the
+        # same cost function. The catalog lasts for a single plan.
+        profile = self.masks[idx], bisect_left(self._distinct, idx + 1), gap
+        entry = self._profiles.get(profile)
+        if entry is None:
             bits = self.can_close[idx] & self.potentially_due[gap]
-            while bits:
-                bit = bits & -bits
-                bits ^= bit
-                terms.append(self.terms[bit.bit_length() - 1])
-            self._profiles[profile] = terms
-        days = tuple(opened[t[0]] for t in terms)
-        key = idx, gap, days
-        if key not in self._answers:
-            self._answers[key] = self._score(idx, gap, terms, days)
-        return self._answers[key]
+            terms = [t for t in self.terms if bits & t[4]]
+            collect = itemgetter(*(t[0] for t in terms)) if terms else None
+            oldest = self.day - max((t[1] for t in terms), default=0)
+            entry = self._profiles[profile] = terms, collect, oldest, {}
+        terms, collect, oldest, answers = entry
+        days = collect(opened) if collect else ()
+        if len(terms) == 1:
+            days = (days,)
+        # Once every fixable deadline has passed, exact dates cease to
+        # affect the projected gain.
+        key = () if days and max(days) < oldest else days
+        if key not in answers:
+            answers[key] = self._score(idx, gap, terms, days)
+        return answers[key]
 
     def _score(self, idx, gap, terms, days):
         # Every newly opened exposure stays within its deadline until at
@@ -160,7 +162,7 @@ class _Catalog:
         for (_, life, _, _, bit), opened in zip(terms, days):
             count = self.day + gap - 1 - opened - life
             if count > 0:
-                late[min(count, gap)] |= bit
+                late[gap if count >= gap else count] |= bit
         penalties = [(4 * count, mask) for count, mask in enumerate(late) if mask]
         if not penalties:
             j = next(alternatives)
@@ -195,61 +197,112 @@ class _Catalog:
 
 
 class _Scores:
-    """Score every release together with exact integer arithmetic.
+    """Compare releases in parallel, one 64-bit field per distinct set.
 
-    Each 64-bit field holds, high to low, an exclusion bit, the cost,
-    the exposure count (10 bits) and the reverse release index (12 bits).
-    Even 600 exploited, overdue advisories over seven days cost at most
-    600 * 100 * 10000 * 5 * 7 < 2**35. No carry can cross fields.
+    Use a common reference cost so rewards stay nonnegative. The high
+    bits hold that reward, then 10 for preferring fewer exposures and
+    12 for preferring the newest version. Even with all 600 advisories
+    overdue and exploited for a week, reward < 2**35, so fields never
+    borrow from or carry into their neighbors.
     """
 
     def __init__(self, catalog):
-        n = len(catalog.masks)
-        self.ones = ((1 << (64 * n)) - 1) // ((1 << 64) - 1)
-        self.base = sum(cost << (64 * i) for i, cost in enumerate(catalog.cost))
-        self.ties = sum(((mask.bit_count() << 12) | (4095 - i)) << (64 * i)
-                        for i, mask in enumerate(catalog.masks))
-        self.coverage = []
-        self.penalty = []
+        self.indices = catalog._distinct
+        n = len(self.indices)
+        ones = ((1 << (64 * n)) - 1) // ((1 << 64) - 1)
+        self.reference = max(catalog.cost)
+        self.base = sum((self.reference - catalog.cost[i]) << (64 * pos)
+                        for pos, i in enumerate(self.indices))
+        self.ties = sum((((1023 - catalog.masks[i].bit_count()) << 12) | i) << (64 * pos)
+                        for pos, i in enumerate(self.indices))
+        self.terms = []
         self.profiles = {}
         for name, lifetime, cost, spans, _ in catalog.terms:
             covered = 0
             for a, b in spans:
-                covered |= (1 << (64 * b)) - (1 << (64 * a))
-            covered &= self.ones
-            self.coverage.append(covered)
-            self.penalty.append((name, lifetime, cost, covered * cost))
+                lo = bisect_left(self.indices, a)
+                hi = bisect_left(self.indices, b)
+                covered |= (1 << (64 * hi)) - (1 << (64 * lo))
+            fixes = ones & ~covered
+            # Each late day saved contributes 4x on top of the base cost.
+            bonus = fixes * (4 * cost)
+            self.terms.append((name, lifetime, fixes, tuple(bonus * k for k in range(8))))
+
+    def _winner(self, lanes, reward):
+        packed = ((reward << 22) | self.ties) & lanes
+        raw = packed.to_bytes(8 * len(self.indices), byteorder)
+        return max(memoryview(raw).cast("Q"))
+
+    def _profile(self, catalog, idx, first):
+        valid = 0
+        names, terms = [], []
+        full = self.base
+        bits = catalog.can_close[idx]
+        while bits:
+            bit = bits & -bits
+            bits ^= bit
+            name, lifetime, fixes, bonuses = self.terms[bit.bit_length() - 1]
+            valid |= fixes
+            if bit & catalog.potentially_due[7]:
+                names.append(name)
+                terms.append((catalog.day - lifetime, bonuses))
+                full += bonuses[1]
+        # Keep only newer release groups which can close an exposure.
+        valid &= ~((1 << (64 * first)) - 1)
+        lanes = valid * ((1 << 64) - 1)
+        # First assume every potential overdue penalty applies for
+        # the whole window. This yields an upper bound per day for
+        # every candidate, with the same tie order for every gap.
+        top = self._winner(lanes, full)
+        dst = top & 4095
+        value = (top >> 22) + catalog.cost[idx] - self.reference
+        required = []
+        bits = catalog.can_close[idx] & ~catalog.masks[dst] & catalog.potentially_due[7]
+        while bits:
+            bit = bits & -bits
+            bits ^= bit
+            name, lifetime, _, _ = self.terms[bit.bit_length() - 1]
+            required.append((name, catalog.day - lifetime))
+        collect = itemgetter(*names) if names else None
+        return lanes, terms, collect, full, catalog.versions[dst], value, required, {}
 
     def best(self, catalog, idx, opened, gap):
-        profile = self.profiles.get(idx)
+        # Two versions can share a profile only when they expose the same
+        # advisories and have the same suffix of distinct newer choices.
+        first = bisect_left(self.indices, idx + 1)
+        key = catalog.masks[idx], first
+        profile = self.profiles.get(key)
         if profile is None:
-            # Exclude older releases and releases retaining every fixable
-            # exposure. Unavoidable exposures cancel in every comparison.
-            excluded, terms = self.ones, []
-            bits = catalog.can_close[idx]
-            while bits:
-                bit = bits & -bits
-                bits ^= bit
-                i = bit.bit_length() - 1
-                excluded &= self.coverage[i]
-                terms.append(self.penalty[i])
-            excluded |= self.ones & ((1 << (64 * (idx + 1))) - 1)
-            profile = (excluded << 63) | self.ties, terms
-            self.profiles[idx] = profile
+            profile = self.profiles[key] = self._profile(catalog, idx, first)
 
-        flags, terms = profile
-        end = catalog.day + gap - 1
-        before = catalog.cost[idx] * gap
-        after = self.base * gap
-        for name, lifetime, weight, retained in terms:
-            count = end - lifetime - opened[name]
-            if count > 0:
-                extra = 4 * min(count, gap)
-                before += weight * extra
-                after += retained * extra
-        raw = ((after << 22) | flags).to_bytes(8 * len(catalog.masks), byteorder)
-        winner = min(memoryview(raw).cast("Q"))
-        return catalog.versions[4095 - (winner & 4095)], before - (winner >> 22)
+        lanes, terms, collect, full, target, value, required, answers = profile
+        # If every exposure saved by the optimistic winner is already late,
+        # it attains its upper bound. No competitor can overtake it.
+        for name, deadline in required:
+            if opened[name] >= deadline:
+                break
+        else:
+            return target, value * gap
+        # Opening dates and the next maintenance window are deployment
+        # specific. The outer caller applies criticality after this lookup.
+        days = collect(opened)
+        if len(terms) == 1:
+            days = (days,)
+        signature = gap, days
+        answer = answers.get(signature)
+        if answer is not None:
+            return answer
+        # Remove the extra 4x for each day the exposure is still on time.
+        reward = full * gap
+        for start, (deadline, bonuses) in zip(days, terms):
+            if start >= deadline:
+                early = start - deadline + 1
+                reward -= bonuses[gap if early >= gap else early]
+        winner = self._winner(lanes, reward)
+        gain = (winner >> 22) + gap * (catalog.cost[idx] - self.reference)
+        answer = catalog.versions[winner & 4095], gain
+        answers[signature] = answer
+        return answer
 
 
 def _eligible(domain, day, catalogs, likelihood, windows):
