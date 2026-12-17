@@ -525,7 +525,7 @@ class ServiceTests(unittest.TestCase):
                          headers=headers, encode_chunked=True)
             response = conn.getresponse()
             self.assertEqual(response.status, 201)
-            self.assertEqual(json.loads(response.read())["release"], dict(RELEASE, ecosystem="plain"))
+            self.assertEqual(json.loads(response.read())["release"], dict(RELEASE, ecosystem="plain", requires=[]))
             conn.request("GET", "/dashboard")
             response = conn.getresponse()
             self.assertEqual(response.status, 200)

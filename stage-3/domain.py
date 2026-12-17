@@ -5,6 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 
+from history import History
 from versions import ECOSYSTEMS, version_key
 
 
@@ -129,6 +130,35 @@ def _package_fields(record, *fields):
     return ecosystem, package
 
 
+def _bounds(interval, ecosystem):
+    _fields(interval, "introduced", "fixed")
+    low, high = interval["introduced"], interval["fixed"]
+    if low is not None:
+        low = _version(low, ecosystem)
+    if high is not None:
+        high = _version(high, ecosystem)
+    if low is not None and high is not None:
+        _require(low < high)
+    return low, high
+
+
+def _validate_release(body):
+    if "requires" not in body:
+        _package_fields(body, "version", "day")
+        return
+    ecosystem, package = _package_fields(body, "version", "day", "requires")
+    requirements = body["requires"]
+    _require(isinstance(requirements, list) and len(requirements) <= 10)
+    seen = {package}
+    for entry in requirements:
+        _fields(entry, "package", "range")
+        name = entry["package"]
+        _text(name, _PACKAGE)
+        _require(name not in seen)
+        seen.add(name)
+        _bounds(entry["range"], ecosystem)
+
+
 def _validate_advisory(body):
     ecosystem, _ = _package_fields(body, "day", "advisory_id", "ranges", "severity", "likelihood")
     _text(body["advisory_id"], _ID)
@@ -137,21 +167,16 @@ def _validate_advisory(body):
     ranges = body["ranges"]
     _require(isinstance(ranges, list) and 1 <= len(ranges) <= 10)
     for interval in ranges:
-        _fields(interval, "introduced", "fixed")
-        low, high = interval["introduced"], interval["fixed"]
-        if low is not None:
-            low = _version(low, ecosystem)
-        if high is not None:
-            high = _version(high, ecosystem)
-        if low is not None and high is not None:
-            _require(low < high)
+        _bounds(interval, ecosystem)
 
 
 def validate(op, body):
     """Validate the complete body independently of current state and retry keys."""
     _require(isinstance(body, dict))
     _integer(body.get("day"), 0)
-    if op in ("releases", "yanks"):
+    if op == "releases":
+        _validate_release(body)
+    elif op == "yanks":
         _package_fields(body, "version", "day")
     elif op == "freezes":
         _fields(body, "day", "deployment_id", "from", "until")
@@ -228,6 +253,8 @@ class Domain:
             for dep in reset_body["deployments"]
         }
         self.releases = {}
+        self.requirements = {}
+        self.history = History(self.deployments)
         self.yanked = {}
         self._freezes = defaultdict(list)
         self.advisories = {}
@@ -267,7 +294,12 @@ class Domain:
             if key in versions:
                 raise Problem(409, "already_released")
             versions[key] = body["version"]
-            result = 201, {"release": {**body, "ecosystem": package[0]}}
+            requires = body.get("requires", [])
+            if requires:
+                self.requirements.setdefault(package, {})[key] = tuple(
+                    ((package[0], entry["package"]), *_bounds(entry["range"], package[0]))
+                    for entry in requires)
+            result = 201, {"release": {**body, "ecosystem": package[0], "requires": requires}}
         elif op == "yanks":
             package = package_id(body)
             key = version_key(body["version"], package[0])
@@ -298,6 +330,7 @@ class Domain:
                 dep["criticality"] = body["criticality"]
             if "windows" in body:
                 dep["windows"] = body["windows"].copy()
+            self.history.by_deployment[ident].change(day, dep)
             result = 200, {"deployment": _deployment_view(dep)}
         elif op == "tokens":
             result = 200, {"token": self._rotate(body)}
@@ -347,6 +380,7 @@ class Domain:
         advisory["published_day"] = advisory.pop("day")
         advisory["exploited_day"] = None
         self.advisories[aid] = advisory
+        bit = self.history.publish(advisory, fix_by(0, advisory["severity"]))
         self._advisory_ids.setdefault(package, []).append(aid)
         matches = self._matches.get(package, {})
         for version, ids in matches.items():
@@ -355,6 +389,11 @@ class Domain:
         for did, version in self._installed.get(package, {}).items():
             if aid in matches[version]:
                 self._open(did, aid, day)
+                # The latest scan still describes the installation at
+                # publication. Earlier queries mask out newer advisories.
+                log = self.history.by_deployment[did]
+                if log.masks:
+                    log.masks[-1] |= bit
         return _advisory_view(advisory)
 
     def _exploit(self, aid, day):
@@ -362,6 +401,7 @@ class Domain:
         if advisory["exploited_day"] is not None:
             raise Problem(409, "already_exploited")
         advisory["exploited_day"] = day
+        self.history.exploit(aid, day)
         severity = advisory["severity"]
         for did in self._installed.get(package_id(advisory), ()):
             opened = self.exposures[did].get(aid)
@@ -452,21 +492,65 @@ class Domain:
                 self._installed.setdefault(package, {})[ident] = new
         dep["packages"] = packages
         dep["last_scan_day"] = body["day"]
+        self.history.scan(ident, body["day"], packages, opened)
+
+    def _as_of(self, query):
+        if "as_of" not in query:
+            return self.day
+        values = query["as_of"]
+        _require(len(values) == 1)
+        raw = values[0]
+        _require(raw.isascii() and raw.isdecimal())
+        digits = raw.lstrip("0") or "0"
+        _require(len(digits) <= len(str(self.day)))
+        day = int(digits)
+        _require(self.history.floor <= day <= self.day)
+        return day
+
+    def _via(self, packages):
+        # An installed dependency is an edge even if its version is
+        # outside the required range. Walk each root once through cycles.
+        edges, incoming = {}, set()
+        for package, version in packages.items():
+            releases = self.requirements.get(package)
+            if releases:
+                requirements = releases.get(version_key(version, package[0]), ())
+                edges[package] = [target for target, _, _ in requirements if target in packages]
+                incoming.update(edges[package])
+        if not incoming:
+            return {key: [key[1]] for key in packages}
+        via = {key: [] for key in packages}
+        for root in sorted(packages.keys() - incoming):
+            seen, stack = set(), [root]
+            while stack:
+                current = stack.pop()
+                if current not in seen:
+                    seen.add(current)
+                    via[current].append(root[1])
+                    stack.extend(edges.get(current, ()))
+        return via
 
     def read(self, op, ident, caller, query):
         if op == "deployment":
-            return {"deployment": _deployment_view(self.deployments[ident])}
+            _require(query.keys() <= {"as_of"})
+            day = self._as_of(query)
+            dep = self.deployments[ident]
+            if day < self.day:
+                dep = self.history.by_deployment[ident].at(day, dep)
+            return {"deployment": _deployment_view(dep)}
         if op == "advisory":
             return {"advisory": _advisory_view(self.advisories[ident])}
         if op == "exposures":
             return self._page(caller, query)
         if op == "summary":
-            return self._summary()
+            _require(query.keys() <= {"as_of"})
+            day = self._as_of(query)
+            return self._summary() if day == self.day else self.history.summary(day)
         raise ValueError("Unknown operation")
 
     def _page(self, caller, query):
-        _require(query.keys() <= {"deployment_id", "after", "limit", "ecosystem"})
-        _require(all(len(values) == 1 for values in query.values()))
+        _require(query.keys() <= {"deployment_id", "after", "limit", "ecosystem", "as_of"})
+        _require(all(len(values) == 1 for name, values in query.items() if name != "as_of"))
         if "deployment_id" in query:
             ident = query["deployment_id"][0]
             self.check_path("deployment", ident, caller)
@@ -475,6 +559,7 @@ class Domain:
             ids = self._ordered_ids
 
         index = self.exposures
+        ecosystem = None
         if "ecosystem" in query:
             ecosystem = query["ecosystem"][0]
             _require(ecosystem in ECOSYSTEMS)
@@ -494,26 +579,46 @@ class Domain:
             _text(after_dep, _ID)
             _text(after_adv, _ID)
 
+        day = self._as_of(query)
+        past = day < self.day
+        if past:
+            published = self.history.published(day, ecosystem)
         rows = []
         for did in ids:
             dep = self.deployments[did]
             if did < after_dep or (caller[0] == "team" and dep["team_id"] != caller[1]):
                 continue
-            for aid in sorted(index.get(did, ())):
+            if past:
+                log = self.history.by_deployment[did]
+                end = bisect_right(log.days, day)
+                if not end or not (active := log.masks[end - 1] & published):
+                    continue
+                openings = self.history.opened(log, end, active)
+                selected = openings
+                packages = dict(log.packages[end - 1])
+            else:
+                openings = self.exposures[did]
+                selected = index.get(did, ())
+                packages = dep["packages"]
+            via = None
+            for aid in sorted(selected):
                 if did == after_dep and aid <= after_adv:
                     continue
                 if len(rows) == limit:
                     return {"exposures": rows, "has_more": True}
+                if via is None:
+                    via = self._via(packages)
                 advisory = self.advisories[aid]
                 package = package_id(advisory)
-                opened = self.exposures[did][aid]
+                opened = openings[aid]
                 deadline = fix_by(opened, advisory["severity"])
+                exploited = advisory["exploited_day"]
                 rows.append({
                     "deployment_id": did, "advisory_id": aid,
                     "ecosystem": package[0], "package": package[1],
-                    "version": dep["packages"][package], "opened_day": opened,
-                    "fix_by": deadline, "exploited": advisory["exploited_day"] is not None,
-                    "overdue": self.day > deadline,
+                    "version": packages[package], "via": via[package], "opened_day": opened,
+                    "fix_by": deadline, "exploited": exploited is not None and exploited <= day,
+                    "overdue": day > deadline,
                 })
         return {"exposures": rows, "has_more": False}
 

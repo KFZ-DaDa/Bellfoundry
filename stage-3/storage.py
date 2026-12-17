@@ -50,10 +50,13 @@ class Journal:
 
 
 _LEGACY = "exposure/1"
-_FORMAT = "exposure/2"
-# Everything before this record (except the reset) was answered by stage 1.
-# It lives inside the checksummed stream so repeated exports retain the cutoff.
+_PREVIOUS = "exposure/2"
+_FORMAT = "exposure/3"
+# Boundaries inside the checksummed stream preserve old response shapes.
+# A direct stage 1 import has no stage 2 history cutoff.
 BEGIN_STAGE_2 = b"!2"
+BEGIN_STAGE_3 = b"!3"
+FROM_STAGE_1 = b"!13"
 _BLOCK = 256 * 1024
 
 
@@ -107,8 +110,8 @@ class Archive:
             if len(tail) < _BLOCK:
                 archive._blocks.pop()
                 archive._tail.extend(tail)
-        if doc["format"] == _LEGACY and archive.records:
-            archive.append(BEGIN_STAGE_2)
+        if archive.records and doc["format"] != _FORMAT:
+            archive.append(FROM_STAGE_1 if doc["format"] == _LEGACY else BEGIN_STAGE_3)
         return archive
 
     @classmethod
@@ -116,7 +119,7 @@ class Archive:
         # The checksum detects corruption. The service also validates every
         # record and reconstructs a fresh domain before swapping live state.
         if (type(doc) is not dict or doc.keys() != {"format", "blocks", "sha256"}
-                or doc["format"] not in (_LEGACY, _FORMAT) or type(doc["blocks"]) is not list):
+                or doc["format"] not in (_LEGACY, _PREVIOUS, _FORMAT) or type(doc["blocks"]) is not list):
             raise ValueError("invalid archive")
         blocks = doc["blocks"]
         if any(type(s) is not str or len(s) > 2 * _BLOCK for s in blocks):

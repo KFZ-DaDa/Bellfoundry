@@ -326,7 +326,7 @@ class State(Checks):
         self.post("scans", 30, "a", packages=packages(p="1.10.0"))
         self.assertEqual(self.page()["exposures"], [{
             "deployment_id": "a", "advisory_id": "A", "package": "p", "version": "1.10.0",
-            "ecosystem": "plain",
+            "ecosystem": "plain", "via": ["p"],
             "opened_day": 0, "fix_by": 30, "exploited": True, "overdue": False,
         }])
         self.assertEqual(self.summary()["risk"], 1700)
@@ -521,7 +521,7 @@ class State(Checks):
                 risk += crit[d] * severity * (10 if a in flagged else 1) * (5 if late else 1)
                 expected.append({
                     "deployment_id": d, "advisory_id": a, "package": p, "ecosystem": "plain",
-                    "version": f"0.0.{installed[d][p]}", "opened_day": start,
+                    "version": f"0.0.{installed[d][p]}", "via": [p], "opened_day": start,
                     "fix_by": start + delay, "exploited": a in flagged, "overdue": late,
                 })
             self.assertEqual(self.page(limit="500"), {"exposures": expected, "has_more": False})

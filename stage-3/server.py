@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, unquote
 from domain import Domain, Problem, validate, validate_reset
 from planner import choose
 from replay import PlanReceipt, Recovery, Releases, ScanReceipt
-from storage import Archive, BEGIN_STAGE_2, Journal, encode
+from storage import Archive, BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1, Journal, encode
 
 
 WRITERS = {"releases": ("feed",), "yanks": ("feed",), "advisories": ("feed",),
@@ -108,6 +108,7 @@ class Session:
         if reset is not None:
             self.archive.append(encode(reset))
             self.archive.append(BEGIN_STAGE_2)
+            self.archive.append(BEGIN_STAGE_3)
             for team in reset["teams"]:
                 self.replies["team", team["team_id"]] = {}
             self.domain = Domain(reset)
@@ -115,6 +116,8 @@ class Session:
     def execute(self, op, ident, key, body, *, recovery=None, targets=None):
         validate(op, body)
         legacy = recovery is not None and recovery.legacy
+        if recovery and recovery.stage < 3 and "requires" in body:
+            raise ValueError("stage 3 request in earlier history")
         if legacy and (op in ("freezes", "yanks") or "ecosystem" in body
                        or (op == "scans" and any("ecosystem" in p for p in body["packages"]))):
             raise ValueError("stage 2 request in stage 1 history")
@@ -154,6 +157,8 @@ class Session:
                 packed = result["plan"]["upgrades"]
                 receipts[key] = encode((op, ident, key, body)), PlanReceipt(packed, legacy)
                 return None, encode(("plan", None, key, body, targets))
+            if recovery and recovery.stage < 3 and op == "releases":
+                del result["release"]["requires"]
             if legacy:
                 _legacy_result(result)
             reply = status, encode(result)
@@ -198,8 +203,8 @@ class Session:
         for record in records:
             if archive is None:
                 session.archive.append(record)
-            if record == BEGIN_STAGE_2:
-                recovery.upgrade()
+            if record in (BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1):
+                recovery.upgrade(record)
                 continue
             if record.startswith(b"S"):
                 name, raw_day, refs, raw_key = record.split(b" ", 3)
@@ -435,5 +440,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     api = Service(os.environ.get("EXPOSURE_DB", "exposure.sqlite3"))
-    with Server(("0.0.0.0", int(os.environ.get("PORT", "8080"))), api) as httpd:
+    host = os.environ.get("EXPOSURE_BIND", "127.0.0.1")
+    with Server((host, int(os.environ.get("PORT", "8080"))), api) as httpd:
         httpd.serve_forever()

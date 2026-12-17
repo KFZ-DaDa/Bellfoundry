@@ -1,4 +1,4 @@
-"""Inherited service contract through the stage 2 HTTP interface.
+"""Inherited service contract through the stage 3 HTTP interface.
 
 Run from this directory with python -B -m unittest -v test_contract.
 The service runs in a private temporary directory. No existing server is used.
@@ -122,7 +122,8 @@ class Service:
             self.port = sock.getsockname()[1]
         self.process = subprocess.Popen(
             [sys.executable, "-B", "server.py"], cwd=self.directory,
-            env=dict(os.environ, PORT=str(self.port), EXPOSURE_DB="checks.sqlite3"),
+            env=dict(os.environ, PORT=str(self.port), EXPOSURE_BIND="127.0.0.1",
+                     EXPOSURE_DB="checks.sqlite3"),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         deadline = time.monotonic() + 60
@@ -195,7 +196,7 @@ class ApiCase(unittest.TestCase):
     def release(self, pkg, version, day=0, **kwargs):
         body = {"package": pkg, "version": version, "day": day}
         self.call("/releases", "feed", body, status=201,
-                  expected={"release": dict(body, ecosystem="plain")}, **kwargs)
+                  expected={"release": dict(body, ecosystem="plain", requires=[])}, **kwargs)
 
     def publish(self, body, **kwargs):
         wire = dict(body)
@@ -301,7 +302,8 @@ class ContractTests(ApiCase):
             for severity, delay in deadlines.items():
                 late = day > opened + delay
                 rows.append({"deployment_id": "A", "advisory_id": f"a{severity:03}",
-                             "ecosystem": "plain", "package": "p", "version": "2.0.0", "opened_day": opened,
+                             "ecosystem": "plain", "package": "p", "via": ["p"],
+                             "version": "2.0.0", "opened_day": opened,
                              "fix_by": opened + delay, "exploited": severity == 90, "overdue": late})
                 risk += severity * criticality * (10 if severity == 90 else 1) * (5 if late else 1)
             self.call("/exposures", "east", expected={"exposures": rows, "has_more": False})
@@ -335,7 +337,7 @@ class ContractTests(ApiCase):
             response = self.call("/exposures" + ("?" + urlencode(query) if query else ""), token)
             limit = query.get("limit", 100)
             rows = [{"deployment_id": dep, "advisory_id": name, "ecosystem": "plain", "package": "p",
-                     "version": "0.0.0", "opened_day": 1, "fix_by": 8,
+                     "version": "0.0.0", "via": ["p"], "opened_day": 1, "fix_by": 8,
                      "exploited": False, "overdue": False} for dep, name in pairs[:limit]]
             self.same(response, {"exposures": rows, "has_more": len(pairs) > limit})
 
@@ -450,7 +452,7 @@ class ContractTests(ApiCase):
                                             "exploited_open": 1, "risk": 22500})
             self.call("/exposures", "e2", expected={"exposures": [{
                 "deployment_id": "A", "advisory_id": "initial", "ecosystem": "plain",
-                "package": "p", "version": "1.9.0",
+                "package": "p", "version": "1.9.0", "via": ["p"],
                 "opened_day": 0, "fix_by": 7, "exploited": True, "overdue": True}], "has_more": False})
 
         self.server.restart()
