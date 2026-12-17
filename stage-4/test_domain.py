@@ -75,6 +75,9 @@ class Validation(Checks):
             ("yanks", {"ecosystem": "heron", "package": "a", "version": "1.post0"}),
             ("freezes", {"deployment_id": "d", "from": 10**50, "until": 10**51}),
             ("advisories", dict(advisory(":" * 64, "0-", 100), likelihood=1000)),
+            ("amendments", {"severity": 0}), ("amendments", {"ranges": advisory()["ranges"]}),
+            ("exploited", {"since": 0}), ("withdrawal", {}),
+            ("acceptances", {"deployment_id": "d", "advisory_id": "a", "until": 10**50}),
             ("exploited", {}), ("changes", {"windows": list(range(7))}),
             ("changes", {"criticality": 5}), ("changes", {"windows": [1], "criticality": 1}),
             ("scans", {"packages": []}), ("tokens", {"role": "scanner", "token": "a"}),
@@ -89,6 +92,18 @@ class Validation(Checks):
 
     def test_bad_fields(self):
         for op, payloads in {
+            "amendments": [{}, {"likelihood": 0}, {"severity": -1}, {"severity": True},
+                           {"severity": 101}, {"severity": 1.0}, {"ranges": []},
+                           {"severity": 1, "ecosystem": "plain"},
+                           {"ranges": advisory()["ranges"] * 11},
+                           {"ranges": [{"introduced": None, "fixed": None, "other": 1}]},
+                           {"ranges": [{"introduced": "0.0.1", "fixed": "0.0.1"}]}],
+            "exploited": [{"since": v} for v in (False, -1, 1, "0", 0.0, [], None)],
+            "withdrawal": [{"severity": 0}, {"since": 0}],
+            "acceptances": [{"deployment_id": d, "advisory_id": a, "until": u}
+                            for d, a, u in [("d", "a", -1), ("d", "a", False), ("d", "a", "0"),
+                                            ("d", "a", 1.0), ("d", "", 0), ("bad/d", "a", 0),
+                                            ([], "a", 0), ("d", "a/b", 0)]],
             "freezes": [{"deployment_id": did, "from": start, "until": stop}
                         for did, start, stop in [("bad/id", 0, 1), (1, 0, 1), ("d", 2, 1),
                                                 ("d", -1, 1), ("d", 0, False), ("d", True, 1)]],
@@ -328,6 +343,7 @@ class State(Checks):
             "deployment_id": "a", "advisory_id": "A", "package": "p", "version": "1.10.0",
             "ecosystem": "plain", "via": ["p"],
             "opened_day": 0, "fix_by": 30, "exploited": True, "overdue": False,
+            "accepted_until": None,
         }])
         self.assertEqual(self.summary()["risk"], 1700)
         self.post("changes", 31, "a", windows=[3, 1], criticality=5)
@@ -523,6 +539,7 @@ class State(Checks):
                     "deployment_id": d, "advisory_id": a, "package": p, "ecosystem": "plain",
                     "version": f"0.0.{installed[d][p]}", "via": [p], "opened_day": start,
                     "fix_by": start + delay, "exploited": a in flagged, "overdue": late,
+                    "accepted_until": None,
                 })
             self.assertEqual(self.page(limit="500"), {"exposures": expected, "has_more": False})
             self.assertEqual(self.summary(), {

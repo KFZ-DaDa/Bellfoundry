@@ -1,23 +1,86 @@
-"""End-of-day reads from an append-only index of scans and settings.
+"""Exposure history ordered by effective day and by the acceptance frontier.
 
-One bit per advisory, in publication order. Keep every scan, including
-intermediate scans within a day. A close followed by a reopen on the same
-day breaks continuity even when both end-of-day installations match.
+A deployment needs one row per day with a scan or a coverage transition.
+Bit i represents advisory i in publication order. For each day keep both the
+final matches and which of those had an interruption or first opened that
+day. This captures same-day close/reopen even if the final masks are equal.
 """
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from functools import reduce
-from operator import and_, itemgetter
+from dataclasses import dataclass
+from operator import attrgetter, itemgetter
+
+from versions import version_key
+
+
+LATE_DAYS = 14
+_day = attrgetter("day")
+_first = itemgetter(0)
+
+
+@dataclass(slots=True)
+class _Inventory:
+    pairs: tuple
+    packages: dict
+    keys: dict
+    revision: int = -1
+    active: int = 0
+
+
+@dataclass(slots=True)
+class _Scan:
+    day: int
+    pairs: tuple
+    # Number of coverage revisions before the FIRST scan on this day.
+    first: int
+
+
+@dataclass(slots=True)
+class _Event:
+    day: int
+    scan: _Scan
+    active: int
+    started: int
+    # Intersection of matches from the first scan through day's end.
+    # Independent of the installation brought forward from the day before.
+    common: int
+    # Skip scan days without openings when walking a long run backwards.
+    previous: "_Event | None"
+
+
+def _last_start(events):
+    if not events:
+        return None
+    last = events[-1]
+    return last if last.started else last.previous
+
+
+def _record(events, day, active, scan=None):
+    """Fold one more moment into a day. Never edit a saved record in place."""
+    previous = events[-1] if events else None
+    if scan is None:
+        scan = previous.scan
+    started = active & ~previous.active if previous else active
+    common = active
+    if previous and previous.day == day:
+        started |= active & previous.started
+        if previous.scan.day == day:
+            common &= previous.common
+            if scan is not previous.scan:
+                scan = _Scan(day, scan.pairs, previous.scan.first)
+        events.pop()
+    events.append(_Event(day, scan, active, started, common, _last_start(events)))
 
 
 class DeploymentHistory:
     def __init__(self, deployment):
         self.settings = []
         self.change(0, deployment)
-        self.days = []
-        self.packages = []
-        self.masks = []
+        self.events = []
+        self._saved = []
+        self._acceptance_edges = {}
+        self._accepted = []
 
     def change(self, day, deployment):
         record = day, deployment["criticality"], tuple(deployment["windows"])
@@ -27,158 +90,383 @@ class DeploymentHistory:
             self.settings.append(record)
 
     def settings_at(self, day):
-        position = bisect_right(self.settings, day, key=itemgetter(0)) - 1
-        return self.settings[position]
-
-    def add_scan(self, day, packages, mask):
-        self.days.append(day)
-        self.packages.append(packages)
-        self.masks.append(mask)
+        return self.settings[bisect_right(self.settings, day, key=_first) - 1]
 
     def at(self, day, deployment):
         _, criticality, windows = self.settings_at(day)
-        end = bisect_right(self.days, day)
+        end = bisect_right(self.events, day, key=_day)
+        scan = self.events[end - 1].scan if end else None
         return {**deployment, "criticality": criticality, "windows": list(windows),
-                "last_scan_day": self.days[end - 1] if end else None,
-                "packages": dict(self.packages[end - 1]) if end else {}}
+                "last_scan_day": scan.day if scan else None,
+                "packages": dict(scan.pairs) if scan else {}}
 
-    def starts(self, end, remaining):
-        """Yield groups of advisories whose uninterrupted run started together."""
-        for i in range(end - 1, -1, -1):
-            if not remaining:
-                break
-            before = self.masks[i - 1] if i else 0
-            started = remaining & ~before
-            if started:
-                yield self.days[i], started
-            remaining &= before
+    def remember(self, frontier):
+        # At the first late write with this highest accepted day, save the
+        # suffix it could alter. No later correction can touch the prefix.
+        if not self._saved or self._saved[-1][0] < frontier:
+            start = bisect_left(self.events, frontier - LATE_DAYS, key=_day)
+            self._saved.append((frontier, start, self.events[start:]))
+
+    def view(self, day, known):
+        events = self.events
+        if self._saved and known < self._saved[-1][0]:
+            # The first correction *after* known captured exactly the old
+            # data needed. Requests already dated beyond known are skipped
+            # by the final effective-day search.
+            i = bisect_right(self._saved, known, key=_first)
+            frontier, start, suffix = self._saved[i]
+            if day >= frontier - LATE_DAYS:
+                events = events[:start] + suffix
+        return events, bisect_right(events, day, key=_day)
+
+    def accept(self, bit, start, until, previous):
+        # The old expiry is either cancelled or precedes a new interval.
+        # Exclusive stops let adjacent spans meet without dropping a day.
+        edges = self._acceptance_edges
+        for date in (max(start, previous + 1), until + 1):
+            edges[date] = edges.get(date, 0) ^ bit
+            if not edges[date]:
+                del edges[date]
+        self._accepted = None
+
+    def accepted(self, day):
+        if self._accepted is None:
+            active = 0
+            self._accepted = []
+            for date, toggle in sorted(self._acceptance_edges.items()):
+                active ^= toggle
+                self._accepted.append((date, active))
+        if not self._accepted:
+            return 0
+        end = bisect_right(self._accepted, day, key=_first)
+        return self._accepted[end - 1][1] if end else 0
+
+
+@dataclass(slots=True)
+class _Revision:
+    day: int
+    package: tuple
+    bit: int
+    previous: tuple
+
+
+def _contains(rules, key):
+    for low, high in rules:
+        if (low is None or low <= key) and (high is None or key < high):
+            return True
+    return False
+
+
+class _Risk:
+    """Bit-sliced severity and deadline groups at the end of one feed day."""
+
+    def __init__(self, previous=None):
+        self.severity = previous.severity.copy() if previous else [0] * 7
+        self.delays = previous.delays.copy() if previous else {}
+
+    def set(self, bit, severity, delay):
+        for i, mask in enumerate(self.severity):
+            self.severity[i] = (mask | bit) if severity & (1 << i) else (mask & ~bit)
+        for past in self.delays:
+            self.delays[past] &= ~bit
+        self.delays[delay] = self.delays.get(delay, 0) | bit
+
+    def weight(self, mask, exploited):
+        higher = mask & exploited
+        total = 0
+        for i, bits in enumerate(self.severity):
+            total += ((mask & bits).bit_count() + 9 * (higher & bits).bit_count()) << i
+        return total
 
 
 class History:
     def __init__(self, deployments):
         self.floor = 0
         self.by_deployment = {did: DeploymentHistory(dep) for did, dep in deployments.items()}
-        self._pairs = {}
+        self.exposures = {did: {} for did in deployments}
+        self.ecosystems = defaultdict(int)
         self._ids = []
         self._bits = {}
-        self._published = []
-        self._exploited_days = []
-        self._exploited_masks = [0]
-        self._ecosystems = defaultdict(int)
-        self._delays = defaultdict(int)
-        self._severity = [0] * 7
-        self._summaries = {}
+        self._pairs = {}
+        self._rules = defaultdict(dict)
+        self._matches = defaultdict(dict)
+        self._installed = {}
+        self._inventory = {}
+        self._changes = []
+        self._severity = defaultdict(list)
+        self._risk = [(0, _Risk())]
+        self._flags = {}
         self._opening_batches = {}
+        self._summaries = {}
 
-    def publish(self, advisory, delay):
-        bit = 1 << len(self._ids)
-        aid = advisory["advisory_id"]
-        self._ids.append(aid)
-        self._bits[aid] = bit
-        self._published.append(advisory["published_day"])
-        self._ecosystems[advisory["ecosystem"]] |= bit
-        self._delays[delay] |= bit
-        for i in range(7):
-            if advisory["severity"] & (1 << i):
-                self._severity[i] |= bit
-        return bit
+    def change(self, did, day, deployment):
+        self.by_deployment[did].change(day, deployment)
+        self._summaries.clear()
 
-    def exploit(self, aid, day):
-        self._exploited_days.append(day)
-        self._exploited_masks.append(self._exploited_masks[-1] | self._bits[aid])
+    def accept(self, did, aid, start, until, previous):
+        self.by_deployment[did].accept(self._bits[aid], start, until, previous)
+        self._summaries.clear()
 
-    def scan(self, did, day, packages, opened):
-        # Share package names and scanner spellings across large repeated
-        # installations. Bound the interning table even for unique aliases.
+    def intern(self, packages):
+        # The scanner's alias has to survive in history even if a different
+        # spelling of the same version is used on the next scan.
         if len(self._pairs) > 32768:
             self._pairs.clear()
-        pairs = tuple(self._pairs.setdefault(pair, pair) for pair in packages.items())
-        mask = sum(map(self._bits.__getitem__, opened))
-        self.by_deployment[did].add_scan(day, pairs, mask)
+        return tuple(self._pairs.setdefault(pair, pair) for pair in packages.items())
 
-    def published(self, day, ecosystem=None):
-        mask = (1 << bisect_right(self._published, day)) - 1
-        return mask if ecosystem is None else mask & self._ecosystems[ecosystem]
+    def publish(self, aid, ecosystem):
+        bit = 1 << len(self._ids)
+        self._ids.append(aid)
+        self._bits[aid] = bit
+        self.ecosystems[ecosystem] |= bit
 
-    def opened(self, log, end, mask):
-        """For a run already underway at publication, the publication day wins."""
-        # Advisory positions and publication days are immutable. The same
-        # run start and bit set always expand to the same opening dates.
-        batches = self._opening_batches
-        result = {}
-        for since, started in log.starts(end, mask):
-            key = since, started
-            if key in batches:
-                result.update(batches[key])
+    def severity(self, aid, day, value, delay):
+        changes = self._severity[aid]
+        if changes and changes[-1][0] == day:
+            changes.pop()
+        changes.append((day, value))
+        last, risk = self._risk[-1]
+        if day != last:
+            risk = _Risk(risk)
+            self._risk.append((day, risk))
+        risk.set(self._bits[aid], value, delay)
+        self._summaries.clear()
+
+    def severity_at(self, aid, day):
+        changes = self._severity[aid]
+        if day >= changes[-1][0]:
+            return changes[-1][1]
+        return changes[bisect_right(changes, day, key=_first) - 1][1]
+
+    def exploit(self, aid, day, since):
+        self._flags[aid] = day, since
+        self._summaries.clear()
+
+    def exploited(self, aid, day, known):
+        flag = self._flags.get(aid)
+        return flag is not None and flag[0] <= known and flag[1] <= day
+
+    def cover(self, aid, day, package, rules):
+        """Update one advisory's range on each observed semantic version."""
+        bit = self._bits[aid]
+        catalog = self._rules[package]
+        previous = catalog.get(bit, ())
+        if rules == previous:
+            return
+        self._changes.append(_Revision(day, package, bit, previous))
+        if rules:
+            catalog[bit] = rules
+        else:
+            del catalog[bit]
+        matches = self._matches[package]
+        for key, mask in matches.items():
+            matches[key] = mask | bit if _contains(rules, key) else mask & ~bit
+        for did, keys in self._installed.items():
+            key = keys.get(package)
+            if key is None:
                 continue
-            group = {}
-            while started:
-                bit = started & -started
-                started ^= bit
-                i = bit.bit_length() - 1
-                group[self._ids[i]] = max(since, self._published[i])
-            if len(batches) >= 128:
-                batches.clear()
-            batches[key] = group
-            result.update(group)
+            events = self.by_deployment[did].events
+            before = events[-1].active
+            if not (before ^ matches[key]) & bit:
+                continue
+            _record(events, day, before ^ bit)
+            if before & bit:
+                del self.exposures[did][aid]
+            else:
+                self.exposures[did][aid] = day
+        self._summaries.clear()
+
+    def _matches_now(self, keys):
+        mask = 0
+        for package, key in keys.items():
+            matches = self._matches[package]
+            if key not in matches:
+                matches[key] = sum(bit for bit, rules in self._rules[package].items()
+                                   if _contains(rules, key))
+            mask |= matches[key]
+        return mask
+
+    def _correct(self, log, day, frontier, pairs, keys, active):
+        """Insert a late scan after all earlier requests of the same day.
+
+        Undo range revisions back to the scan day on just this installation.
+        Replay their transitions until the next scan. Its final matches are
+        independent of this correction, but its opening dates need a new
+        continuity check across the first scan of that day.
+        """
+        log.remember(frontier)
+        events = log.events
+        index = bisect_right(events, day, key=_day)
+        stop = index
+        while stop < len(events) and events[stop].scan.day != events[stop].day:
+            stop += 1
+        following = events[stop] if stop < len(events) else None
+        limit = following.scan.first if following else len(self._changes)
+        first = bisect_right(self._changes, day, key=_day)
+        transitions = []
+        for i in range(len(self._changes) - 1, first - 1, -1):
+            revision = self._changes[i]
+            key = keys.get(revision.package)
+            if key is None:
+                continue
+            bit = revision.bit
+            if bool(active & bit) != _contains(revision.previous, key):
+                if i < limit:
+                    transitions.append((revision.day, active))
+                active ^= bit
+
+        tail = events[stop + 1:]
+        del events[index:]
+        _record(events, day, active, _Scan(day, pairs, first))
+        for when, mask in reversed(transitions):
+            _record(events, when, mask)
+        if following is not None:
+            carried = events[-1].active
+            if events[-1].day == following.day:
+                carried &= ~events.pop().started
+            started = following.active & ~(carried & following.common)
+            events.append(_Event(following.day, following.scan, following.active,
+                                 started, following.common, _last_start(events)))
+            # Refresh the start links only inside the bounded late window.
+            # The saved suffix for earlier knowledge keeps its own links.
+            for event in tail:
+                events.append(_Event(event.day, event.scan, event.active,
+                                     event.started, event.common, _last_start(events)))
+
+    def _snapshot(self, pairs, packages):
+        # Recovery shares immutable tuples of decoded pairs. Keep a strong
+        # reference to each tuple so its identity is unique while cached.
+        # New requests build fresh tuples and use their contents instead.
+        key = id(pairs) if packages is None else pairs
+        item = self._inventory.get(key)
+        if item is None:
+            if len(self._inventory) >= 2048:
+                self._inventory.clear()
+            if packages is None:
+                packages = dict(pairs)
+            keys = {p: version_key(v, p[0]) for p, v in pairs}
+            item = self._inventory[key] = _Inventory(pairs, packages, keys)
+        if item.revision != len(self._changes):
+            item.active = self._matches_now(item.keys)
+            item.revision = len(self._changes)
+        return item
+
+    def scan(self, did, day, frontier, pairs, latest, packages):
+        log = self.by_deployment[did]
+        events = log.events
+        item = self._snapshot(pairs, packages)
+        keys, active = item.keys, item.active
+        if latest:
+            self._installed[did] = keys
+        if day < frontier:
+            self._correct(log, day, frontier, pairs, keys, active)
+            self.exposures[did] = self.opened(events, len(events), events[-1].active)
+        else:
+            before = events[-1].active if events else 0
+            _record(events, day, active, _Scan(day, pairs, len(self._changes)))
+            if before != active:
+                # A change between affected versions is uninterrupted.
+                current = self.exposures[did]
+                if not before & active:
+                    current.clear()
+                else:
+                    closed = before & ~active
+                    while closed:
+                        bit = closed & -closed
+                        closed ^= bit
+                        del current[self._ids[bit.bit_length() - 1]]
+                if active & ~before:
+                    current.update(self._batch(day, active & ~before))
+        self._summaries.clear()
+        return item.packages
+
+    def restore(self, did, last_scan_day, packages, opened):
+        """Seed starts supplied with a legacy snapshot whose past is unavailable."""
+        pairs = self.intern(packages)
+        self._installed[did] = self._snapshot(pairs, packages).keys
+        events = self.by_deployment[did].events
+        starts = defaultdict(int)
+        for aid, day in opened.items():
+            starts[day] |= self._bits[aid]
+        starts.setdefault(last_scan_day, 0)
+        scan = _Scan(last_scan_day, pairs, len(self._changes))
+        mask = 0
+        for day, bits in sorted(starts.items()):
+            mask |= bits
+            _record(events, day, mask, scan)
+        self.exposures[did] = opened.copy()
+        self._summaries.clear()
+
+    def _batch(self, day, mask):
+        # A dense rollout often opens the same set at many sites.
+        key = day, mask
+        batches = self._opening_batches
+        if key in batches:
+            return batches[key]
+        group = {}
+        while mask:
+            bit = mask & -mask
+            mask ^= bit
+            group[self._ids[bit.bit_length() - 1]] = day
+        if len(batches) >= 128:
+            batches.clear()
+        batches[key] = group
+        return group
+
+    def opened(self, events, end, mask):
+        """For each active bit, find the last day on which a new run began."""
+        result = {}
+        event = events[end - 1]
+        while mask:
+            started = mask & event.started
+            if started:
+                result.update(self._batch(event.day, started))
+                mask ^= started
+            event = event.previous
         return result
 
-    def _weight(self, mask, exploited):
-        # Sum exact severities for a whole set at once. The seven masks
-        # select the advisories with bit i set in their severity (0..100).
-        higher = mask & exploited
-        total = 0
-        for i, b in enumerate(self._severity):
-            total += ((mask & b).bit_count() + 9 * (higher & b).bit_count()) << i
-        return total
-
-    def summary(self, day):
-        # Called only for days strictly before the live day. Monotonic
-        # acceptance means later writes cannot invalidate these answers.
-        if day in self._summaries:
-            return self._summaries[day].copy()
-        published = self.published(day)
-        exploited = self._exploited_masks[bisect_right(self._exploited_days, day)]
-        cutoffs = [(day - delay, mask & self.published(day - delay - 1))
-                   for delay, mask in sorted(self._delays.items())]
+    def summary(self, day, known):
+        key = day, known
+        if key in self._summaries:
+            return self._summaries[key].copy()
+        risk = self._risk[bisect_right(self._risk, day, key=_first) - 1][1]
+        exploited = sum(self._bits[aid] for aid, (flag, since) in self._flags.items()
+                        if flag <= known and since <= day)
+        cutoffs = [(day - delay, mask) for delay, mask in sorted(risk.delays.items())
+                   if mask and day > delay]
         weights = {0: 0}
-        count = overdue = flagged = risk = 0
+        count = overdue = flagged = total = 0
         for log in self.by_deployment.values():
-            end = bisect_right(log.days, day)
-            if not end:
+            events, end = log.view(day, known)
+            if not end or not (active := events[end - 1].active):
                 continue
-            active = published & log.masks[end - 1]
-            if not active:
-                continue
-            late = 0
-            continuous, last = active, end - 1
-            for cutoff, eligible in cutoffs:
-                # To be overdue, the exposure must already be open *before*
-                # the cutoff, and survive every intervening scan. Visit
-                # shorter deadlines first to intersect each scan only once.
-                if not continuous & eligible:
-                    continue
-                start = bisect_left(log.days, cutoff, 0, last + 1) - 1
-                if start < 0:
-                    break
-                continuous = reduce(and_, log.masks[start:last], continuous)
-                if not continuous:
-                    break
-                late |= continuous & eligible
-                last = start
             count += active.bit_count()
-            overdue += late.bit_count()
             flagged += (active & exploited).bit_count()
+            exposed = active & ~log.accepted(day)
+            if not exposed:
+                continue
+            # An exposure is overdue only if its latest start is strictly
+            # before the cutoff. Walk backwards once across all delay groups.
+            event = events[end - 1]
+            remaining, late = exposed, 0
+            for cutoff, eligible in cutoffs:
+                if not remaining & eligible:
+                    continue
+                while event and event.day >= cutoff and remaining:
+                    remaining &= ~event.started
+                    event = event.previous
+                late |= remaining & eligible
+                remaining &= ~eligible
+            overdue += late.bit_count()
             _, criticality, _ = log.settings_at(day)
-            # Reuse severity totals across sites with the same advisories.
-            if active not in weights:
-                weights[active] = self._weight(active, exploited)
+            if exposed not in weights:
+                weights[exposed] = risk.weight(exposed, exploited)
             if late not in weights:
-                weights[late] = self._weight(late, exploited)
-            risk += criticality * (weights[active] + 4 * weights[late])
+                weights[late] = risk.weight(late, exploited)
+            total += criticality * (weights[exposed] + 4 * weights[late])
         answer = {"day": day, "open_exposures": count, "overdue": overdue,
-                  "exploited_open": flagged, "risk": risk}
+                  "exploited_open": flagged, "risk": total}
         if len(self._summaries) >= 512:
             self._summaries.clear()
-        self._summaries[day] = answer
+        self._summaries[key] = answer
         return answer.copy()

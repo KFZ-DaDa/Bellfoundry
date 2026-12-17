@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from server import Service
-from storage import Archive, BEGIN_STAGE_2, BEGIN_STAGE_3, encode
+from storage import Archive, BEGIN_STAGE_2, BEGIN_STAGE_3, BEGIN_STAGE_4, encode
 
 
 def requirement(package, low=None, high=None):
@@ -208,6 +208,43 @@ class HistoryCase(unittest.TestCase):
         self.assertEqual(json.loads(self.get_raw("/deployments/d?as_of=2")), expected)
         self.assertEqual(json.loads(self.get_raw("/deployments/d"))["deployment"]["packages"], [])
 
+    def test_backfill_alias_and_dependency_paths_across_transfer(self):
+        for item in [release("lib", "1"), release("lib", "2"),
+                     release("root", "1", requirement("lib"))]:
+            self.post("/releases", item)
+        self.post("/advisories", dict(advisory_id="a", package="lib", ecosystem="heron",
+                                      day=1, severity=90, likelihood=5,
+                                      ranges=[dict(introduced=None, fixed="3")]))
+        self.scan("d", 2, {"lib": "1.0", "root": "1"})
+        self.scan("d", 9, {"lib": "2", "root": "1"})
+        self.post("/acceptances", dict(day=10, deployment_id="d", advisory_id="a", until=12), "a")
+        self.post("/advisories/a/amendments", dict(day=12, severity=40,
+                  ranges=[dict(introduced="1.dev0", fixed="3.0")]), status=200)
+        first = self.get_raw("/exposures?as_of=7", "a")
+        self.post("/advisories/a/exploited", dict(day=13, since=5), status=200)
+        scan = dict(day=6, packages=[dict(ecosystem="heron", package="lib", version="2.0.0")])
+        path = "/deployments/d/scans"
+        receipt = self.post(path, scan, "s", 200, key="retro")
+        self.assertEqual(receipt["deployment"]["last_scan_day"], 9)
+        self.assertEqual(receipt, json.loads(self.get_raw("/deployments/d")))
+        self.post("/advisories/a/withdrawal", dict(day=14), status=200)
+        self.scan("d", 15, {})
+        for attempt in range(2):
+            if attempt:
+                self.transfer()
+            self.assertEqual(self.post(path, scan, "s", 200, key="retro"), receipt)
+            self.assertEqual(self.get_raw("/exposures?as_of=7&known=12", "a"), first)
+            current = json.loads(self.get_raw("/exposures?as_of=7&known=13&ecosystem=heron", "a"))
+            row, = current["exposures"]
+            earlier, = json.loads(first)["exposures"]
+            self.assertEqual(earlier["via"], ["root"])
+            self.assertEqual(row, dict(earlier, version="2.0.0", via=["lib"], exploited=True))
+            self.assertEqual(json.loads(self.get_raw("/exposures?as_of=7", "a")), current)
+            dep = json.loads(self.get_raw("/deployments/d?as_of=7"))["deployment"]
+            self.assertEqual((dep["last_scan_day"], dep["packages"]), (6, scan["packages"]))
+            for day, expected in [(9, 900), (10, 0), (12, 0), (13, 400), (14, 0)]:
+                self.assertEqual(json.loads(self.get_raw(f"/summary?as_of={day}"))["risk"], expected)
+
     def test_repeated_rollout_rechecks_changed_clients_and_libraries(self):
         for body in [release("p", "1"), release("p", "2", requirement("lib", "2")),
                      release("lib", "1"), release("lib", "2"),
@@ -258,8 +295,10 @@ class HistoryCase(unittest.TestCase):
                 arc.append(record)
             self.post("/_test/import", arc.export(), status=status)
 
-        for tail in ([BEGIN_STAGE_2], [BEGIN_STAGE_3], [BEGIN_STAGE_2, BEGIN_STAGE_3], []):
-            import_records([records[0], *tail, *records[3:]], 204 if len(tail) == 2 else 422)
+        boundaries = [BEGIN_STAGE_2, BEGIN_STAGE_3, BEGIN_STAGE_4]
+        for tail in ([BEGIN_STAGE_2, BEGIN_STAGE_4], [BEGIN_STAGE_3, BEGIN_STAGE_4],
+                     boundaries[:2], boundaries[::-1], [], boundaries):
+            import_records([records[0], *tail, *records[4:]], 204 if tail == boundaries else 422)
             self.assertEqual(self.get_raw("/_test/export"), original)
 
         def plan(slots, refs, day=0, key="p"):
