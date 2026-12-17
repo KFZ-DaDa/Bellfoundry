@@ -101,8 +101,9 @@ class Service:
     def __init__(self, directory):
         self.directory = directory
         self.process = None
-        for name in ("server.py", "storage.py", "domain.py", "planner.py"):
-            shutil.copyfile(Path(__file__).with_name(name), Path(directory, name))
+        for source in Path(__file__).parent.glob("*.py"):
+            if not source.name.startswith("test_"):
+                shutil.copyfile(source, Path(directory, source.name))
 
     def stop(self):
         if self.process is not None:
@@ -411,6 +412,12 @@ class ContractTests(unittest.TestCase):
             target = {"team_id": "E"} if old == "east" else {"role": old}
             result = post("/tokens", "ops", dict(target, token=token, day=7), "rotate-" + old)
             self.same(result, {"token": dict(target, day=7)})
+        # A fresh key on the same day must see the plan even after a transfer.
+        # Once the clock advances, stale_time would mask a missing plan record.
+        at_plan = self.call("/_test/export", None)
+        self.call("/_test/reset", None, RESET, status=204)
+        self.call("/_test/import", None, at_plan, status=204)
+        self.call("/plans", "ops", plan, status="already_planned")
         self.call("/deployments/A/changes", "ops", {"day": 8, "windows": [1]})
 
         def verify():
@@ -423,6 +430,9 @@ class ContractTests(unittest.TestCase):
             self.call("/deployments/A", "e2", expected={"deployment": dict(
                 RESET["deployments"][0], packages=first["packages"], last_scan_day=2,
                 criticality=5, windows=[1])})
+            metadata = dict(a, published_day=0, exploited_day=0)
+            del metadata["day"]
+            self.call("/advisories/initial", expected={"advisory": metadata})
             self.call("/plans", "ops", plan, status="stale_time")
             self.call("/summary", expected={"day": 8, "open_exposures": 1, "overdue": 1,
                                             "exploited_open": 1, "risk": 22500})
