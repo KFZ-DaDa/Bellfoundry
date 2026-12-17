@@ -8,47 +8,73 @@ import argparse
 from collections import defaultdict
 import random
 
-from domain import Domain, affected, fix_by, version_key
+from domain import Domain, fix_by, version_key
 from planner import _plan, choose
+from solver import Network, bits
 
 
 def starting_policy(state, day, slots):
-    """Stage 2 §14. After saturation keep walking for already funded targets."""
+    """§14 with stage 3's repeat walks and fewest-upgrades fallback."""
     if not slots:
         return []
-    releases = {name: [(key, text) for key, text in sorted(versions.items())
-                       if key not in state.yanked.get(name, ())]
-                for name, versions in state.releases.items()}
+    network = Network(state)
+    sites = {}
     rows = []
     for did, dep in state.deployments.items():
         if day % 7 not in dep["windows"] or state.frozen(did, day):
             continue
+        site = sites[did] = network.site(dep["packages"])
         for aid, opened in state.exposures[did].items():
             a = state.advisories[aid]
+            p = a["ecosystem"], a["package"]
+            choices = site.lines[p].fixes[aid] & site.domains[p]
+            if not choices:
+                continue
             weight = dep["criticality"] * a["severity"]
             if a["exploited_day"] is not None:
                 weight *= 10
             if day > fix_by(opened, a["severity"]):
                 weight *= 5
-            rows.append((-weight, did, aid))
+            rows.append((-weight, did, aid, p, choices))
+    rows.sort()
+    upgrades, used = [], set()
+    fixed, paid = defaultdict(dict), defaultdict(int)
 
-    upgrades, seen, used = [], set(), set()
-    for _, did, aid in sorted(rows):
-        a = state.advisories[aid]
-        name = a["ecosystem"], a["package"]
-        if (did, name) in seen:
-            continue
-        current = version_key(state.deployments[did]["packages"][name], name[0])
-        for key, text in releases[name]:
-            if key <= current:
+    def add(did, moves):
+        fixed[did].update(moves)
+        for p, j in moves.items():
+            used.add((p, did if p[0] == "plain" else j))
+            if p[0] != "plain":
+                paid[p] |= 1 << j
+            upgrades.append(_record(p, sites[did].lines[p].text[j]) | {"deployment_id": did})
+
+    while True:
+        before = len(upgrades)
+        for _, did, _, p, choices in rows:
+            if p in fixed[did]:
                 continue
-            slot = name, key if name[0] != "plain" else did
-            if (len(used) < slots or slot in used) and not affected(text, a):
-                upgrades.append({"deployment_id": did, "ecosystem": name[0],
-                                 "package": name[1], "version": text})
-                seen.add((did, name))
-                used.add(slot)
+            site = sites[did]
+            one = site.singles(site.remaining(fixed[did]), p) & choices
+            if len(used) == slots:
+                one &= paid.get(p, 0)
+            if one:
+                add(did, {p: next(bits(one))})
+        if len(upgrades) > before:
+            continue
+        for _, did, _, p, choices in rows:
+            if p in fixed[did]:
+                continue
+            site = sites[did]
+            domains = site.remaining(fixed[did])
+            for count in range(2, len(domains) + 1):
+                moves = site.find(domains, p, choices, paid, slots - len(used), max_changes=count)
+                if moves:
+                    add(did, moves)
+                    break
+            if len(upgrades) > before:
                 break
+        if len(upgrades) == before:
+            break
     return upgrades
 
 
@@ -105,8 +131,30 @@ def _apply(state, day, slots, policy):
         changed[did][name] = job["version"]
     assert len(used) <= slots
     for did, versions in changed.items():
+        for p, v in versions.items():
+            key = version_key(v, p[0])
+            for q, low, high in state.requirements.get(p, {}).get(key, ()):
+                if (did, p) in pairs or (did, q) in pairs:
+                    selected = version_key(versions[q], q[0])
+                    assert (low is None or low <= selected) and (high is None or selected < high)
         _scan(state, day, did, versions)
     return state.read("summary", None, ("ops", None), {})["risk"]
+
+
+def _requires(mode, p, number):
+    eco, name = p
+    index = int(name[3:])
+    if mode == "cycles":
+        target, low, high = (index + 1) % 4, number, number + 1
+    elif mode in ("clients", "mixed") and index:
+        target = index - 1 if mode == "mixed" else 0
+        low = max(1, number - 2)
+        high = number + 1 + (index % 2 if mode == "mixed" else 0)
+    else:
+        return []
+    return [{"package": f"lib{target}",
+             "range": {"introduced": _v((eco, name), low, True),
+                       "fixed": _v((eco, name), high, True)}}]
 
 
 def _quarter(policy, seed, mode, days):
@@ -119,17 +167,27 @@ def _quarter(policy, seed, mode, days):
             for i in range(48)]
     state = Domain({"teams": [{"team_id": "t", "token": "team"}], "deployments": deps,
                     "feed_token": "f", "scanner_token": "s", "ops_token": "o"})
-    packages = {dep["deployment_id"]: rng.sample(names, 8) for dep in deps}
+    if mode in ("cycles", "clients", "mixed"):
+        packages = {}
+        for dep in deps:
+            families = rng.sample(ecosystems, 2)
+            packages[dep["deployment_id"]] = [p for p in names if p[0] in families
+                                             and (mode != "mixed" or rng.random() < .9)]
+    else:
+        packages = {dep["deployment_id"]: rng.sample(names, 8) for dep in deps}
     releases = {p: 0 for p in names}
     flags = defaultdict(list)
     yanked = set()
     aid = loss = 0
     for day in range(days):
+        synchronized = {e: rng.random() < .20 for e in ecosystems} if mode == "cycles" else {}
         for p in names:
-            for _ in range(6 if day == 0 else int(rng.random() < 0.20)):
+            release = synchronized[p[0]] if synchronized else rng.random() < .20
+            for _ in range(6 if day == 0 else int(release)):
                 releases[p] += 1
                 state.apply("releases", None,
-                            dict(_record(p, _v(p, releases[p])), day=day), None)
+                            dict(_record(p, _v(p, releases[p])), day=day,
+                                 requires=_requires(mode, p, releases[p])), None)
         if day and rng.random() < 0.3:
             p = rng.choice(names)
             v = releases[p] - rng.randrange(3)
@@ -138,8 +196,10 @@ def _quarter(policy, seed, mode, days):
                 yanked.add((p, v))
         for did, installed in packages.items():
             if day == 0 or rng.random() < 0.025:
-                _scan(state, day, did, {p: _v(p, max(1, releases[p] - rng.randrange(6)), True)
-                                        for p in installed})
+                lag = rng.randrange(6) if mode in ("cycles", "clients") else None
+                _scan(state, day, did, {
+                    p: _v(p, max(1, releases[p] - (rng.randrange(6) if lag is None else lag)), True)
+                    for p in installed})
         if day and day % 5 == 0:
             state.apply("changes", rng.choice(deps)["deployment_id"],
                         {"day": day, "windows": rng.sample(range(7), rng.randint(1, 7)),
@@ -180,16 +240,18 @@ def _quarter(policy, seed, mode, days):
     return loss
 
 
-SCENARIOS = {"tight": 2, "bursts": 8, "gaps": 6, "noisy": 5, "roomy": 25, "recent": 8}
+SCENARIOS = {"clients": 5, "cycles": 9, "mixed": 6, "tight": 2, "bursts": 8,
+             "gaps": 6, "noisy": 5, "roomy": 25, "recent": 8}
 
 
-def compare(policies, seeds, days=90):
+def compare(policies, seeds, days=90, scenarios=SCENARIOS):
     print("Loss over", len(seeds), "seeds of", days, "days")
     print("scenario", *(p.__name__ for p in policies))
     totals = [0] * len(policies)
-    for mode in SCENARIOS:
-        row = [sum(_quarter(policy, seed, mode, days) for seed in seeds) for policy in policies]
-        print(mode, *row, flush=True)
+    for mode in scenarios:
+        samples = [[_quarter(policy, seed, mode, days) for policy in policies] for seed in seeds]
+        row = list(map(sum, zip(*samples)))
+        print(mode, *row, "above baseline", sum(s[-1] > s[0] for s in samples), flush=True)
         totals = [x + y for x, y in zip(totals, row)]
     print("total", *totals)
     return totals
@@ -200,8 +262,11 @@ if __name__ == "__main__":
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--days", type=int, default=90)
+    parser.add_argument("--scenario", action="append", choices=SCENARIOS)
+    parser.add_argument("--variants", action="store_true", help="include extra forecasting variants")
     args = parser.parse_args()
     if not 1 <= args.days <= 180 or args.seeds < 1:
         parser.error("supply positive --seeds and --days between 1 and 180")
-    compare((starting_policy, net_today, preventive, newest, choose),
-            range(args.start, args.start + args.seeds), args.days)
+    policies = (starting_policy, net_today, preventive, newest, choose) if args.variants else (
+        starting_policy, net_today, choose)
+    compare(policies, range(args.start, args.start + args.seeds), args.days, args.scenario or SCENARIOS)

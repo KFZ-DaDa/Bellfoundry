@@ -9,6 +9,8 @@ import random
 from types import SimpleNamespace
 import unittest
 
+from comparison import starting_policy
+from planner import choose
 from solver import Feasibility, Network
 from versions import version_key
 
@@ -105,8 +107,116 @@ class Case:
         return any(p in additional and self.here[did][p] in affected and additional[p] not in affected
                    for p, affected, _ in self.issues.values())
 
+    def complete(self, chosen, slots, options):
+        paid = {(p, did if p[0] == "plain" else j)
+                for did, row in chosen.items() for p, j in row.items()}
+        if len(paid) >= slots:
+            return len(paid) == slots
+        for did, fixed in chosen.items():
+            for row in options[did]:
+                if fixed.items() <= row.items():
+                    extra = {p: j for p, j in row.items() if p not in fixed}
+                    if price(extra, paid) <= slots - len(paid) and self.closes(did, extra):
+                        return False
+        return True
+
+    def loss(self, state, chosen):
+        total = 0
+        for did, row in chosen.items():
+            after = self.here[did] | row
+            total += state.deployments[did]["criticality"] * sum(
+                w for p, affected, w in self.issues.values() if after.get(p) in affected)
+        return total
+
+    def evaluate(self, state, policy, slots, options):
+        chosen = {did: {} for did in self.here}
+        for item in policy(state, 0, slots):
+            did = item["deployment_id"]
+            p = item["ecosystem"], item["package"]
+            j = int(item["version"].split(".")[1])
+            if p in chosen[did] or item["version"] != version(p, j):
+                raise AssertionError(item)
+            chosen[did][p] = j
+        if any(row not in options[did] for did, row in chosen.items()):
+            raise AssertionError(("illegal assignment", slots, chosen))
+        if not self.complete(chosen, slots, options):
+            raise AssertionError(("slot rule", slots, chosen))
+        return self.loss(state, chosen)
+
+
+def exact_comparison(start=500, seeds=240):
+    """Return count, optimal choices, and exact / service / starting daily loss.
+
+    Every deployment has a daily window. All advisories are new, have
+    likelihood zero and are unexploited, so forecast and day-zero risk agree.
+    Only generated catalogs containing actual dependencies are included.
+    """
+    count = optimal = 0
+    totals = [0, 0, 0]
+    for seed in range(start, start + seeds):
+        case = Case(seed, n=3, m=3)
+        if not case.rules:
+            continue
+        state = case.state()
+        options = {d: list(case.options(d)) for d in case.here}
+        plans = [dict(zip(options, rows)) for rows in product(*options.values())]
+        plans.sort(key=lambda chosen: case.loss(state, chosen))
+        for slots in (1, 2, 3, 5, 10):
+            best = next(row for row in plans if case.complete(row, slots, options))
+            losses = (case.loss(state, best), case.evaluate(state, choose, slots, options),
+                      case.evaluate(state, starting_policy, slots, options))
+            totals = [x + y for x, y in zip(totals, losses)]
+            count += 1
+            optimal += losses[0] == losses[1]
+    return count, optimal, tuple(totals)
+
 
 class SolverTests(unittest.TestCase):
+    def test_small_plans_minimize_daily_loss_including_adverse_fills(self):
+        count, optimal, (best, service, baseline) = exact_comparison(seeds=35)
+        self.assertGreater(count, 100)
+        self.assertEqual(count, optimal)
+        self.assertEqual(best, service)
+        self.assertLessEqual(service, baseline)
+
+    def test_larger_plans_against_every_legal_extension(self):
+        for seed in range(50):
+            case = Case(seed + 2000, n=5, m=3, count=3)
+            state = case.state()
+            options = {d: list(case.options(d)) for d in case.here}
+            for slots in (0, 1, 2, 4, 9, 100):
+                with self.subTest(seed=seed, slots=slots):
+                    case.evaluate(state, choose, slots, options)
+
+    def test_oldest_compatible_target_shared_by_two_three_package_bundles(self):
+        case = Case(1, n=3, m=3, count=2)
+        lib, api, worker = case.names
+        case.here = {did: dict.fromkeys(case.names, 0) for did in ("a", "b")}
+        case.issues = {"vulnerability": (lib, {0}, 93)}
+        case.yanks = {(api, 2), (worker, 2), (lib, 0)}
+        case.rules = {(api, 0): [(lib, 0, 1)], (worker, 0): [(lib, 0, 1)],
+                      (api, 1): [(lib, 1, 3)], (worker, 1): [(lib, 1, 2)]}
+        state = case.state()
+        self.assertEqual(choose(state, 0, 2), [])
+        for policy in (choose, starting_policy):
+            full = policy(state, 0, 3)
+            self.assertEqual(len(full), 6)
+            self.assertTrue(all(item["version"] == version(lib, 1) for item in full))
+        state.yanked[lib].add(key(lib, 1))
+        self.assertEqual(choose(state, 0, 100), [])
+
+    def test_fixed_neighbor_is_not_charged_twice(self):
+        case = Case(0, n=3, m=2, count=1)
+        lib, fixed, helper = case.names
+        case.here = {"d0": dict.fromkeys(case.names, 0)}
+        case.rules = {(lib, 1): [(fixed, 1, 2), (helper, 1, 2)]}
+        case.issues = {"active": (lib, {0}, 50)}
+        case.yanks = set()
+        check = Feasibility(case.state(), set())
+        selected = {fixed: key(fixed, 1)}
+        self.assertFalse(check.can_add("d0", selected, 1))
+        self.assertTrue(check.can_add("d0", selected, 2))
+
     def test_exhaustive_extensions_with_mixed_paid_and_fixed_targets(self):
         checks = possible = 0
         for seed in range(100):
@@ -164,10 +274,26 @@ class SolverTests(unittest.TestCase):
         state = case.state()
         self.assertFalse(Feasibility(state, set()).can_add("d0", {}, 29))
         self.assertTrue(Feasibility(state, set()).can_add("d0", {}, 30))
+        self.assertEqual(choose(state, 0, 29), [])
+        self.assertEqual(len(choose(state, 0, 30)), 30)
         paid = {(p, key(p, 1)) for p in case.names}
         self.assertTrue(Feasibility(state, paid).can_add("d0", {}, 0))
         case.yanks.add((case.names[-1], 1))
         self.assertFalse(Feasibility(case.state(), set()).can_add("d0", {}, 1000))
+
+    def test_bulk_selection_counts_each_plain_change_and_keeps_components_whole(self):
+        case = Case(0, n=16, m=2)
+        case.here = {str(i): dict.fromkeys(case.names, 0) for i in range(100)}
+        case.rules = {(p, 1): [(case.names[i ^ 1], 1, 2)] for i, p in enumerate(case.names)}
+        case.issues = {str(i): (p, {0}, i + 1) for i, p in enumerate(case.names)}
+        case.yanks = set()
+        state = case.state()
+        plan = choose(state, 0, 31)
+        self.assertEqual(len(plan), 30)
+        by_site = {}
+        for u in plan:
+            by_site.setdefault(u["deployment_id"], {})[u["ecosystem"], u["package"]] = 1
+        self.assertTrue(all(case.legal(d, row) for d, row in by_site.items()))
 
 
 if __name__ == "__main__":
