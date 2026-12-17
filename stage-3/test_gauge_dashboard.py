@@ -15,6 +15,7 @@ from test_gauge_ecosystems import item
 
 SUMMARY = ("day", "open_exposures", "overdue", "exploited_open", "risk")
 ECOSYSTEMS = ("", "crane", "heron", "plain", "wren")
+CLIENTS = [f"client-{i:02}-" + "x" * 54 for i in range(26)]
 
 # Read the actual visible text. Scope field selectors to their respective row
 # since a legal advisory ID could itself end in "-state" or "-version".
@@ -50,8 +51,14 @@ class DashboardTests(ApiCase):
                     item("crane", "1:2.001~a-01"), item("wren", "1.2.3+" + "x" * 58, package)]
         for record in versions:
             self.call("/releases", "feed", dict(record, day=0), status=201)
+        # Fill all 30 installation positions. The unexposed clients have
+        # maximal names and each points to the same exposed package.
+        clients = [item("heron", "1", name) for name in reversed(CLIENTS)]
+        deps = [{"package": package, "range": {"introduced": None, "fixed": None}}]
+        for client in clients:
+            self.call("/releases", "feed", dict(client, day=0, requires=deps), status=201)
         for dep in ids:
-            self.report(dep, {"day": 0, "packages": versions})
+            self.report(dep, {"day": 0, "packages": versions + clients})
         for n, record in enumerate(versions + [versions[0]] * 17):
             aid = f"a{n:02}" if n else "a00:" + "9" * 60
             self.publish(dict(advisory(aid, record["package"], [91, 90, 69][n % 3], (None, None)),
@@ -142,6 +149,15 @@ class DashboardTests(ApiCase):
                 self.verify_view(page, "wren")
                 select.select_option("heron")
                 self.verify_view(page, "heron")
+                paths = page.get_by_test_id("exposures").locator("details").first
+                paths.locator("summary").press("Enter")
+                listing = paths.locator("div")
+                self.assertTrue(listing.is_visible())
+                self.assertEqual(listing.text_content(), ", ".join(CLIENTS))
+                self.assertTrue(listing.evaluate("n => n.scrollWidth <= n.clientWidth"))
+                self.verify_view(page, "heron")
+                paths.locator("summary").press("Enter")
+                self.assertFalse(listing.is_visible())
                 # Both day and due date must remain exact plain decimal integers.
                 update = dict(advisory("-new", package, 99, (None, None)), ecosystem="heron", day=10**20 + 123)
                 self.publish(update)
