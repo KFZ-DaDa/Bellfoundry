@@ -118,8 +118,8 @@ class Service:
             self.port = sock.getsockname()[1]
         self.process = subprocess.Popen(
             [sys.executable, "-B", "server.py"], cwd=self.directory,
-            env=dict(os.environ, PORT=str(self.port)), stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            env=dict(os.environ, PORT=str(self.port), EXPOSURE_DB="checks.sqlite3"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
