@@ -1,4 +1,4 @@
-"""Stage 1, through the public HTTP interface only.
+"""Inherited service contract through the stage 2 HTTP interface.
 
 Run from this directory with python -B -m unittest -v test_contract.
 The service runs in a private temporary directory. No existing server is used.
@@ -9,6 +9,9 @@ Evidence map
   §§4–8, 12       error precedence, visibility, key ownership and immutable replies
   §§2, 12–13      concurrent writers, abrupt process death, reset and transfer
   §14             policy choices are free within §§1 and 10
+
+The test_gauge modules extend this map with ecosystem orders, shared slots,
+yanks, freezes, stage 1 transfer and an optional isolated browser exercise.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -98,10 +101,10 @@ class OracleTests(unittest.TestCase):
 
 
 class Service:
-    def __init__(self, directory):
+    def __init__(self, directory, source_root=Path(__file__).parent):
         self.directory = directory
         self.process = None
-        for source in Path(__file__).parent.glob("*.py"):
+        for source in [*source_root.glob("*.py"), *source_root.glob("dashboard.html")]:
             if not source.name.startswith("test_"):
                 shutil.copyfile(source, Path(directory, source.name))
 
@@ -134,7 +137,7 @@ class Service:
             time.sleep(0.03)
         raise TimeoutError("no healthy response within 60s")
 
-    def request(self, path, token="ops", body=None, key=None):
+    def exchange(self, path, token="ops", body=None, key=None):
         headers = {}
         if token is not None:
             headers["Authorization"] = "Bearer " + token
@@ -149,13 +152,16 @@ class Service:
         try:
             conn.request(method, path, body, headers)
             response = conn.getresponse()
-            payload = response.read()
-            return response.status, (json.loads(payload) if payload and path != "/health" else None)
+            return response.status, response.getheader("Content-Type"), response.read()
         finally:
             conn.close()
 
+    def request(self, path, token="ops", body=None, key=None):
+        status, _, payload = self.exchange(path, token, body, key)
+        return status, (json.loads(payload) if payload and path != "/health" else None)
 
-class ContractTests(unittest.TestCase):
+
+class ApiCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory()
@@ -188,10 +194,12 @@ class ContractTests(unittest.TestCase):
 
     def release(self, pkg, version, day=0, **kwargs):
         body = {"package": pkg, "version": version, "day": day}
-        self.call("/releases", "feed", body, status=201, expected={"release": body}, **kwargs)
+        self.call("/releases", "feed", body, status=201,
+                  expected={"release": dict(body, ecosystem="plain")}, **kwargs)
 
     def publish(self, body, **kwargs):
         wire = dict(body)
+        wire.setdefault("ecosystem", "plain")
         wire["published_day"] = wire.pop("day")
         wire["exploited_day"] = None
         return self.call("/advisories", "feed", body, status=201, expected={"advisory": wire}, **kwargs)
@@ -199,6 +207,8 @@ class ContractTests(unittest.TestCase):
     def report(self, dep, body, **kwargs):
         return self.call(f"/deployments/{dep}/scans", "scanner", body, **kwargs)
 
+
+class ContractTests(ApiCase):
     def test_first_failure_and_clock(self):
         bad = b'{"day":'
         for path, caller, wrong in [
@@ -291,7 +301,7 @@ class ContractTests(unittest.TestCase):
             for severity, delay in deadlines.items():
                 late = day > opened + delay
                 rows.append({"deployment_id": "A", "advisory_id": f"a{severity:03}",
-                             "package": "p", "version": "2.0.0", "opened_day": opened,
+                             "ecosystem": "plain", "package": "p", "version": "2.0.0", "opened_day": opened,
                              "fix_by": opened + delay, "exploited": severity == 90, "overdue": late})
                 risk += severity * criticality * (10 if severity == 90 else 1) * (5 if late else 1)
             self.call("/exposures", "east", expected={"exposures": rows, "has_more": False})
@@ -324,7 +334,7 @@ class ContractTests(unittest.TestCase):
         def page(token, pairs, **query):
             response = self.call("/exposures" + ("?" + urlencode(query) if query else ""), token)
             limit = query.get("limit", 100)
-            rows = [{"deployment_id": dep, "advisory_id": name, "package": "p",
+            rows = [{"deployment_id": dep, "advisory_id": name, "ecosystem": "plain", "package": "p",
                      "version": "0.0.0", "opened_day": 1, "fix_by": 8,
                      "exploited": False, "overdue": False} for dep, name in pairs[:limit]]
             self.same(response, {"exposures": rows, "has_more": len(pairs) > limit})
@@ -358,7 +368,8 @@ class ContractTests(unittest.TestCase):
         for dep in windows:
             pairs = [(p, v) for (d, p), v in runs.items() if d == dep]
             response = self.report(dep, scan(0, *reversed(pairs)))
-            self.same(response["deployment"]["packages"], scan(0, *sorted(pairs))["packages"])
+            self.same(response["deployment"]["packages"], [
+                {"ecosystem": "plain", "package": p, "version": v} for p, v in sorted(pairs)])
         for day, slots in ((0, 0), (1, 1), (2, 1000), (7, 3), (8, 20)):
             if day == 2:
                 windows["A."] = [2, 3]
@@ -370,7 +381,8 @@ class ContractTests(unittest.TestCase):
             self.same(response, {"plan": dict(body, upgrades=upgrades)})
             self.assertIsInstance(upgrades, list)
             for upgrade in upgrades:
-                self.assertEqual(set(upgrade), {"deployment_id", "package", "version"})
+                self.assertEqual(set(upgrade), {"deployment_id", "ecosystem", "package", "version"})
+                self.assertEqual(upgrade["ecosystem"], "plain")
             chosen = frozenset((u["deployment_id"], u["package"], u["version"]) for u in upgrades)
             self.assertEqual(len(chosen), len(upgrades))
             self.assertIn(chosen, set(legal_plans(day, slots, windows, runs, releases, advisories)))
@@ -406,7 +418,7 @@ class ContractTests(unittest.TestCase):
         post("/deployments/A/changes", "ops", {"day": 3, "criticality": 5}, "change")
         plan = {"day": 7, "slots": 1}
         self.same(post("/plans", "ops", plan, "plan", 201), {"plan": dict(plan, upgrades=[
-            {"deployment_id": "A", "package": "p", "version": "1.10.0"}])})
+            {"deployment_id": "A", "ecosystem": "plain", "package": "p", "version": "1.10.0"}])})
         new = {"scanner": "s2", "feed": "f2", "east": "e2"}
         for old, token in new.items():
             target = {"team_id": "E"} if old == "east" else {"role": old}
@@ -428,16 +440,17 @@ class ContractTests(unittest.TestCase):
                 self.call("/tokens", "ops", {"team_id": "W", "token": old, "day": 8}, status="token_taken")
             self.call("/deployments/A-/scans", "s2", first, key="accept", status="idempotency_key_reuse")
             self.call("/deployments/A", "e2", expected={"deployment": dict(
-                RESET["deployments"][0], packages=first["packages"], last_scan_day=2,
+                RESET["deployments"][0], packages=[dict(first["packages"][0], ecosystem="plain")], last_scan_day=2,
                 criticality=5, windows=[1])})
-            metadata = dict(a, published_day=0, exploited_day=0)
+            metadata = dict(a, published_day=0, exploited_day=0, ecosystem="plain")
             del metadata["day"]
             self.call("/advisories/initial", expected={"advisory": metadata})
             self.call("/plans", "ops", plan, status="stale_time")
             self.call("/summary", expected={"day": 8, "open_exposures": 1, "overdue": 1,
                                             "exploited_open": 1, "risk": 22500})
             self.call("/exposures", "e2", expected={"exposures": [{
-                "deployment_id": "A", "advisory_id": "initial", "package": "p", "version": "1.9.0",
+                "deployment_id": "A", "advisory_id": "initial", "ecosystem": "plain",
+                "package": "p", "version": "1.9.0",
                 "opened_day": 0, "fix_by": 7, "exploited": True, "overdue": True}], "has_more": False})
 
         self.server.restart()
@@ -477,7 +490,7 @@ class ContractTests(unittest.TestCase):
         for code, data in results[:5]:
             if code == 201:
                 self.same(data, {"plan": {"day": 7, "slots": 1, "upgrades": [
-                    {"deployment_id": "A", "package": "p", "version": "1.0.1"}]}})
+                    {"deployment_id": "A", "ecosystem": "plain", "package": "p", "version": "1.0.1"}]}})
             else:
                 self.assertEqual((code, data["error"]["code"]), (409, "already_planned"))
         scans = [("/deployments/A/scans", "scanner", scan(8, ("p", v)), "race")
