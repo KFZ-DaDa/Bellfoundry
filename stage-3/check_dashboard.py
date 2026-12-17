@@ -117,9 +117,10 @@ def test(page, api, origin, output):
     token.fill("operations")
     token.press("Enter")
 
-    def verify(filter_value=""):
-        stats = get("/summary")
-        expected = get("/exposures?limit=50" + ("&ecosystem=" + filter_value if filter_value else ""))
+    def verify(filter_value="", day=None):
+        stats = get("/summary" if day is None else f"/summary?as_of={day}")
+        expected = get("/exposures?limit=50" + ("&ecosystem=" + filter_value if filter_value else "")
+                       + ("" if day is None else f"&as_of={day}"))
         expect(table).to_be_visible()
         expect(error).to_be_hidden()
         expect(scope).to_have_value(filter_value)
@@ -159,6 +160,53 @@ def test(page, api, origin, output):
     # Multiple changes in the same event turn must leave the last choice live.
     scope.evaluate("""el => { for (const v of ['plain', 'crane', 'wren']) {
         el.value=v; el.dispatchEvent(new Event('change')); } }""")
+    verify("wren")
+    # Two clients reach the same package. Expose their names without
+    # changing the package text used by screen readers and API clients.
+    source = dict(ecosystem="wren", package="auth-core", version="4.7.1-rc.3+prod")
+    requires = [dict(package="auth-core", range=dict(introduced=None, fixed=None))]
+    clients = [dict(ecosystem="wren", package=p, version="1.0.0") for p in ("worker", "api")]
+    for client in clients:
+        post("/releases", "feed", **client, requires=requires, day=35)
+    post("/deployments/atlas-eu/scans", "scanner", packages=[source, *clients], day=35)
+    refresh.click()
+    via = table.locator("tr").first.locator(".via")
+    expect(via.locator("summary")).to_have_text("Via 2 top-level packages")
+    via.locator("summary").press("Enter")
+    expect(via.locator("div")).to_be_visible()
+    expect(via.locator("div")).to_have_text("api, worker")
+    day_button, day_field = page.locator(".day"), page.get_by_label("End of day")
+    day_button.press("Enter")
+    expect(day_field).to_be_focused()
+    day_field.fill("-1")
+    day_field.press("Enter")
+    expect(page.locator("#date-error")).to_contain_text("whole day")
+    day_field.fill("36")
+    day_field.press("Enter")
+    expect(page.locator("#date-error")).to_contain_text("outside")
+    verify("wren")
+    day_field.fill("0011")
+    day_field.press("Enter")
+    verify("wren", 11)
+    expect(day_button).to_be_focused()
+    expect(via).to_have_text("Top level")
+    scope.select_option("heron")
+    verify("heron", 11)
+    refresh.click()
+    verify("heron", 11)
+    expect(page.get_by_role("status")).to_contain_text("Fleet updated")
+    day_button.click()
+    for width in (1440, 791, 520, 320):
+        page.set_viewport_size({"width": width, "height": 820})
+        fit()
+        if width in (320, 1440):
+            screenshot("historical-" + str(width))
+    day_field.press("Escape")
+    expect(day_button).to_be_focused()
+    day_button.press("Enter")
+    page.locator("#latest").click()
+    verify("heron")
+    scope.select_option("wren")
     verify("wren")
     token.fill("team")
     submit.click()
@@ -245,8 +293,8 @@ def run(output=None):
             assert not errors, errors
             context.close()
             browser.close()
-            print("Dashboard passed. Exact token identities, 50-row ordering, filters, refresh, races, "
-                  "exact dates, empty fleet, lock, 320–1440px layouts and same-origin requests.")
+            print("Dashboard passed. Token identities, 50-row ordering, filters, refresh, races, "
+                  "day selection, dependency roots, empty fleet, lock, 320–1440px and same origin.")
         finally:
             httpd.shutdown()
             thread.join()
