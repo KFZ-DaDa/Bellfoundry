@@ -185,7 +185,8 @@ def fleet_at(day):
             late = day > opened + delay
             risk += severity * dep["criticality"] * (10 if exploited else 1) * (5 if late else 1)
             rows.append(dict(package, deployment_id=name, advisory_id=aid, via=roots,
-                             opened_day=opened, fix_by=opened + delay, exploited=exploited, overdue=late))
+                             opened_day=opened, fix_by=opened + delay, exploited=exploited, overdue=late,
+                             accepted_until=None))
     summary = {"day": day, "open_exposures": len(rows), "risk": risk,
                "exploited_open": sum(r["exploited"] for r in rows), "overdue": sum(r["overdue"] for r in rows)}
     return deployments, rows, summary

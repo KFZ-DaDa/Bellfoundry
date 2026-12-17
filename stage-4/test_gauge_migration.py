@@ -1,6 +1,6 @@
 """Cross-version transfer, including historical *wire* replies.
 
-The small, readable exposure/1 fixture also works in a standalone stage 3
+The small, readable exposure/1 fixture also works in a standalone stage 4
 checkout. In the workshop, run the same trace against the frozen sibling
 service in a temporary directory and use its real export for the upgrade.
 """
@@ -150,7 +150,7 @@ class MigrationTests(ApiCase):
             packages=[plain, dict(plain, package="z", version="0.0.1")])})
         self.call("/exposures?ecosystem=plain", "east2", expected={"has_more": False, "exposures": [
             dict(plain, deployment_id="A", advisory_id="adv", opened_day=1,
-                 fix_by=8, overdue=False, exploited=True, via=["p"])]})
+                 fix_by=8, overdue=False, exploited=True, via=["p"], accepted_until=None)]})
         # Semantic defaults do not rewrite the body that owns an old key.
         self.call("/releases", "feed2", dict(plain, day=0), key="r0", status="idempotency_key_reuse")
         self.call("/deployments/A/scans", "scanner2", {"day": 0, "packages": [

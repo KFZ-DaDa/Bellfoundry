@@ -1,4 +1,4 @@
-"""Stage 2 -> 3 transfer. Compare receipts as bytes, independently of replay.
+"""Stage 2 -> current transfer. Compare receipts as bytes, independently of replay.
 
 In the workshop, obtain the document from the actual frozen stage 2 server
 and check the compact commands below against its export. In a standalone
@@ -123,7 +123,7 @@ class StageTwoUpgradeTests(ApiCase):
         self.call("/releases", "feed2", dict(item("heron", "1.0"), day=0, requires=[]),
                   key="old-0", status="idempotency_key_reuse")
         row = dict(item("heron", "1"), deployment_id="A", advisory_id="old", opened_day=1,
-                   fix_by=8, exploited=True, overdue=False, via=["p"])
+                   fix_by=8, exploited=True, overdue=False, via=["p"], accepted_until=None)
         self.call("/exposures?as_of=7", expected={"exposures": [row], "has_more": False})
         self.call("/summary?as_of=7", expected={"day": 7, "open_exposures": 1, "overdue": 0,
                                                "exploited_open": 1, "risk": 3800})

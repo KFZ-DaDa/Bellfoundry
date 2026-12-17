@@ -131,7 +131,8 @@ class EcosystemTests(ApiCase):
                     dep = self.report("A", {"day": 0, "packages": [package]})
                     self.same(dep["deployment"]["packages"], [package])
                     row = dict(package, deployment_id="A", advisory_id=ecosystem + str(i),
-                               opened_day=0, fix_by=30, exploited=False, overdue=False, via=["p"])
+                               opened_day=0, fix_by=30, exploited=False, overdue=False, via=["p"],
+                               accepted_until=None)
                     self.call("/exposures", "east", expected={"exposures": [row], "has_more": False})
         self.server.restart()
         self.call("/exposures?ecosystem=crane", expected={"exposures": [row], "has_more": False})
@@ -197,7 +198,7 @@ class EcosystemTests(ApiCase):
         def check():
             for token, ids in (("east", ["A", "A."]), ("west", ["A-"]), ("ops", ["A", "A-", "A."])):
                 expected = [dict(p, deployment_id=dep, advisory_id=f"x{i}", opened_day=1, fix_by=8,
-                                 overdue=True, exploited=i == 2, via=[p["package"]])
+                                 overdue=True, exploited=i == 2, via=[p["package"]], accepted_until=None)
                             for dep in ids for i, p in enumerate(source if dep == "A" else installed)
                             if p["ecosystem"] == "heron"]
                 self.call("/exposures?ecosystem=heron&limit=2", token,

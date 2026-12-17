@@ -1,9 +1,10 @@
-"""Independent finite plan oracle for stage 3 (§§1, 10, 11 and 14).
+"""Independent finite plan oracle for stage 4 (§§1, 10, 11 and 14).
 
 Enumerate the complete final installation for each small deployment, including
 preventive choices. Check only edges touching an upgrade, then ask whether an
 extension that preserves *every* selected destination fits in the global slot
-budget. No planner search, order or range code is shared with the oracle.
+budget. Accepted pairs are omitted from weight and rule 4 only. No planner
+search, order or range code is shared with the oracle.
 
 Run `python -B test_gauge_bundles.py` for one-day loss comparisons on matched
 small cases. Unittest checks legality without prescribing an optimization policy.
@@ -20,6 +21,7 @@ import unittest
 import zlib
 
 from test_contract import ApiCase, RESET, advisory
+from test_gauge_ecosystems import item
 from test_gauge_history import requirement
 from test_gauge_migration import canonical, legacy_archive
 from test_gauge_plans import VERSIONS, entry
@@ -42,6 +44,7 @@ class Fleet:
     issues: dict                        # advisory ID -> (package, affected ranks, severity)
     yanked: set = field(default_factory=set)
     frozen: set = field(default_factory=set)
+    accepted: set = field(default_factory=set)   # (deployment, advisory) on the plan day
 
     def choices(self, did):
         old = self.runs[did]
@@ -71,6 +74,7 @@ class Fleet:
 
     def closes(self, changes, specific=None):
         return any(name == p and self.runs[did][p] in affected and version not in affected
+                   and (did, aid) not in self.accepted
                    and (specific is None or specific == (did, aid))
                    for did, p, version in changes for aid, (name, affected, _) in self.issues.items())
 
@@ -115,7 +119,8 @@ class Fleet:
         for d, p, v in plan:
             final[d][p] = v
         return sum(CRITICALITY[d] * severity for d, installed in final.items()
-                   for p, affected, severity in self.issues.values() if installed.get(p) in affected)
+                   for aid, (p, affected, severity) in self.issues.items()
+                   if installed.get(p) in affected and (d, aid) not in self.accepted)
 
     def optimum(self, budget):
         all_plans = (frozenset().union(*local) for local in product(*self.legal_local.values()))
@@ -128,7 +133,7 @@ class Fleet:
         order = sorted((-CRITICALITY[d] * severity, d, aid)
                        for d, installed in self.runs.items()
                        for aid, (p, affected, severity) in self.issues.items()
-                       if installed.get(p) in affected)
+                       if installed.get(p) in affected and (d, aid) not in self.accepted)
         plan = frozenset()
         while True:
             previous = plan
@@ -165,6 +170,8 @@ class Fleet:
             yield "scans", did, {"day": 0, "packages": packages}
         for did in sorted(self.frozen):
             yield "freezes", None, {"day": 0, "deployment_id": did, "from": 0, "until": 7}
+        for did, aid in sorted(self.accepted):
+            yield "acceptances", None, dict(day=0, deployment_id=did, advisory_id=aid, until=0)
 
 
 def paired_clients(eco):
@@ -181,10 +188,26 @@ def paired_clients(eco):
 
 
 class OracleTests(unittest.TestCase):
+    def test_acceptance_relaxes_saturation_without_prohibiting_joint_work(self):
+        fleet = paired_clients("wren")
+        fleet.accepted = {("A", "risk"), ("A.", "risk")}
+        self.assertIsNone(fleet.violation(set(), 5))
+        self.assertEqual(fleet.starting_policy(5), frozenset())
+        # An unaccepted zero-severity issue still forces a joint fix. It must
+        # be possible to move the accepted library as a supporting package.
+        fleet.issues["client"] = ("api", {0}, 0)
+        self.assertIn("rule 4", fleet.violation(set(), 5))
+        left = frozenset({("A", "api", 1), ("A", "lib", 1)})
+        self.assertIsNone(fleet.violation(left, 5))
+        self.assertEqual(fleet.starting_policy(5), left)
+        fleet.accepted.remove(("A.", "risk"))
+        self.assertIn("rule 4", fleet.violation(left, 5))
+
     def test_generated_plans_extensions_and_exact_one_day_lower_bound(self):
         for seed in range(16):
             with self.subTest(seed=seed):
                 self.assertEqual(len(list(score(generated(seed), (0, 1, 2, 3, 5)))), 5)
+                self.assertEqual(len(list(score(with_acceptances(seed), (0, 1, 2, 3, 5)))), 5)
 
     def test_reject_partial_joint_work_and_count_only_unpaid_destinations(self):
         fleet = paired_clients("wren")
@@ -244,6 +267,15 @@ def generated(seed):
     return Fleet(eco, runs, needs, issues, yanked, {"A."} if seed % 13 == 0 else set())
 
 
+def with_acceptances(seed):
+    fleet = generated(seed)
+    rng = Random(seed + 101)
+    fleet.accepted = {(d, aid) for d, installed in fleet.runs.items()
+                      for aid, (p, affected, _) in fleet.issues.items()
+                      if installed[p] in affected and rng.random() < .45}
+    return fleet
+
+
 def score(fleet, budgets):
     """Drive the public policy entry point. Reference calculations use only Fleet."""
     from domain import Domain
@@ -263,9 +295,9 @@ def score(fleet, budgets):
         yield best, actual, starting
 
 
-def compare(seeds=48):
+def compare(seeds=48, make=generated):
     budgets = (1, 2, 3, 5)
-    samples = [list(score(generated(i), budgets)) for i in range(seeds)]
+    samples = [list(score(make(i), budgets)) for i in range(seeds)]
     print("slots  cases  best  service  starting  optimal  better  worse")
     for i, budget in enumerate(budgets):
         triples = [sample[i] for sample in samples]
@@ -281,8 +313,99 @@ class BundleTests(ApiCase):
             if op == "scans":
                 self.report(ident, body)
             else:
-                self.call("/" + op, "ops" if op == "freezes" else "feed", body,
+                self.call("/" + op, "ops" if op in ("freezes", "acceptances") else "feed", body,
                           status=200 if op == "yanks" else 201)
+
+    def test_failed_joint_fixes_remain_eligible_as_terms_expire_and_ranges_change(self):
+        fleet = paired_clients("heron")
+        fleet.issues["client"] = ("api", {0}, 0)
+        self.load(fleet)
+        through = {("A", "risk"): 3, ("A.", "risk"): 1, ("A", "client"): 0}
+        for (did, aid), until in through.items():
+            self.call("/acceptances", "east", dict(day=0, deployment_id=did, advisory_id=aid,
+                                                   until=until), status=201)
+        before = [self.call("/deployments/" + d) for d in fleet.runs]
+        receipts = []
+        for day in range(6):
+            if day == 3:
+                self.call("/advisories/client/withdrawal", "feed", {"day": day})
+                del fleet.issues["client"]
+            if day == 5:
+                self.call("/advisories/risk/amendments", "feed", dict(
+                    day=day, ranges=[dict(introduced="1.1", fixed=None)]))
+                fleet.issues["risk"] = ("lib", {2}, 95)
+            fleet.accepted = {pair for pair, until in through.items() if day <= until}
+            body = dict(day=day, slots=5)
+            response = self.call("/plans", "ops", body, key=f"plan-{day}", status=201)
+            plan = fleet.decode(response["plan"]["upgrades"], 5)
+            if day in (1, 2, 4):
+                self.assertIn(("A", "lib", 1), plan)
+            if day in (2, 3, 4):
+                self.assertIn(("A.", "lib", 1), plan)
+            receipts.append((body, response))
+            # No scan confirms any of the proposed bundles. None took effect.
+            self.same([self.call("/deployments/" + d) for d in fleet.runs], before)
+        self.call("/_test/import", None, self.call("/_test/export", None), status=204)
+        self.server.restart()
+        for day, (body, response) in enumerate(receipts):
+            self.call("/plans", "ops", body, key=f"plan-{day}", status=201, expected=response)
+        self.same([self.call("/deployments/" + d) for d in fleet.runs], before)
+
+    def test_import_must_recheck_empty_plans_even_for_an_unchanged_scan(self):
+        # The same empty choice is sufficient on day 0 and illegal on day 1.
+        # No change to the scan, releases or advisory count invalidates a cache.
+        for reason in ("expiry", "amendment"):
+            with self.subTest(reason=reason):
+                affected = {0, 2} if reason == "expiry" else {2}
+                fleet = Fleet("heron", {"A": {"lib": 0}}, {}, {"x": ("lib", affected, 0)})
+                if reason == "expiry":
+                    fleet.accepted = {("A", "x")}
+                self.load(fleet)
+                self.call("/plans", "ops", dict(day=0, slots=3), key="first", status=201)
+                if reason == "amendment":
+                    self.call("/advisories/x/amendments", "feed", dict(
+                        day=1, ranges=[dict(introduced=None, fixed="1.1rc1")]))
+                body = dict(day=1, slots=3)
+                answer = self.call("/plans", "ops", body, key="second", status=201)
+                self.assertEqual(len(answer["plan"]["upgrades"]), 1)
+                original = self.call("/_test/export", None)
+                raw = b"".join(zlib.decompress(base64.b64decode(b)) for b in original["blocks"])
+                records = raw.rstrip(b"\n").split(b"\n")
+                result = json.loads(records.pop())
+                self.assertEqual(result[:4], ["plan", None, "second", body])
+                result[4] = ""
+                forged = legacy_archive([*records, canonical(result)], original["format"])
+                self.call("/_test/import", None, forged, status="validation_failed")
+                self.same(self.call("/_test/export", None), original)
+                self.call("/_test/import", None, original, status=204)
+                self.call("/plans", "ops", body, key="second", status=201, expected=answer)
+
+    def test_validate_each_saved_plan_against_its_original_knowledge(self):
+        # The first backfill makes the earlier plan look like a non-upgrade.
+        # The second makes the empty plan look underfilled. Both were legal
+        # at receipt, and the same-day second scan reopens the exposure.
+        old, new = item("heron", "1"), item("heron", "2")
+        for pkg in (old, new):
+            self.call("/releases", "feed", dict(pkg, day=0), status=201)
+        self.publish(dict(advisory("risk", "p", 100, (None, "2")), ecosystem="heron"))
+        self.call("/deployments/A/changes", "ops", dict(day=0, windows=list(range(7))))
+        self.report("A", dict(day=0, packages=[old]))
+        receipts = []
+        for day, replacement in ((10, new), (11, old), (12, None)):
+            body = dict(day=day, slots=2)
+            rows = [] if day == 11 else [dict(new, deployment_id="A")]
+            expected = {"plan": dict(body, upgrades=rows)}
+            self.call("/plans", "ops", body, key=f"p{day}", status=201, expected=expected)
+            receipts.append((body, expected))
+            if replacement:
+                self.report("A", dict(day=9, packages=[replacement]))
+        self.call("/_test/import", None, self.call("/_test/export", None), status=204)
+        self.server.restart()
+        for body, expected in receipts:
+            self.call("/plans", "ops", body, key=f"p{body['day']}", status=201, expected=expected)
+        self.same(self.call("/exposures")["exposures"][0]["opened_day"], 9)
+        self.assertEqual(self.call("/summary?as_of=10&known=10")["open_exposures"], 0)
+        self.assertEqual(self.call("/summary?as_of=10&known=11")["open_exposures"], 1)
 
     def test_shared_library_costs_yanks_and_old_plan_validation(self):
         for eco in VERSIONS:
@@ -379,4 +502,6 @@ class BundleTests(ApiCase):
 
 
 if __name__ == "__main__":
-    compare()
+    for make in (generated, with_acceptances):
+        print(make.__name__)
+        compare(make=make)

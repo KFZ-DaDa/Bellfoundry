@@ -67,9 +67,11 @@ class DashboardTests(ApiCase):
         self.assertEqual(self.call("/summary")["open_exposures"], 63)
         return package
 
-    def expected_view(self, ecosystem):
-        summary = self.call("/summary")
+    def expected_view(self, ecosystem, dates=""):
+        summary = self.call("/summary" + ("?" + dates if dates else ""))
         path = "/exposures?limit=50" + ("&ecosystem=" + ecosystem if ecosystem else "")
+        if dates:
+            path += "&" + dates
         expected = []
         for row in self.call(path)["exposures"]:
             state = "exploited" if row["exploited"] else "overdue" if row["overdue"] else "open"
@@ -78,9 +80,9 @@ class DashboardTests(ApiCase):
                              str(row["fix_by"]), state])
         return [[str(summary[name]) for name in SUMMARY], expected]
 
-    def verify_view(self, page, ecosystem):
+    def verify_view(self, page, ecosystem, dates=""):
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
-        expected = self.expected_view(ecosystem)
+        expected = self.expected_view(ecosystem, dates)
         try:
             page.wait_for_function("expected => JSON.stringify((" + VIEW + ")()) === JSON.stringify(expected)",
                                    arg=expected, timeout=5000)
@@ -107,6 +109,10 @@ class DashboardTests(ApiCase):
     def test_browser_open_all_filters_refresh_and_lost_access(self):
         from playwright.sync_api import sync_playwright
         package = self.populate()
+        until = 10**23 + 7
+        aid = "a00:" + "9" * 60
+        self.call("/acceptances", "east", dict(day=9, deployment_id="A.:_" + "x" * 60,
+                                               advisory_id=aid, until=until), status=201)
         origin = "http://127.0.0.1:" + str(self.server.port)
         unexpected, errors = [], []
 
@@ -158,6 +164,30 @@ class DashboardTests(ApiCase):
                 self.verify_view(page, "heron")
                 paths.locator("summary").press("Enter")
                 self.assertFalse(listing.is_visible())
+                # The accepted pair still displays its independent exploited
+                # state. The expiry must survive both large integers and wrapping.
+                note = page.locator(".accepted")
+                self.assertEqual(note.inner_text(), "Risk accepted through day " + str(until))
+                self.assertTrue(note.evaluate("n => n.scrollWidth <= n.clientWidth"))
+                self.call(f"/advisories/{aid}/amendments", "feed", dict(day=10, severity=40))
+                self.report("B-2", dict(day=4, packages=[]))
+                choose = page.locator('button[aria-controls="picker"]')
+                end, known = page.locator("#as-of"), page.locator("#known")
+                for cutoff in ("9", ""):
+                    choose.press("Enter")
+                    end.fill("9")
+                    end.press("Tab")
+                    self.assertTrue(known.evaluate("n => n === document.activeElement"))
+                    known.fill(cutoff)
+                    known.press("Enter")
+                    page.locator("#picker").wait_for(state="hidden")
+                    dates = "as_of=9" + ("&known=9" if cutoff else "")
+                    self.verify_view(page, "heron", dates)
+                    self.assertTrue(choose.evaluate("n => n === document.activeElement"))
+                    self.assertEqual(note.inner_text(), "Risk accepted through day " + str(until))
+                choose.press("Enter")
+                page.locator("#latest").press("Enter")
+                self.verify_view(page, "heron")
                 # Both day and due date must remain exact plain decimal integers.
                 update = dict(advisory("-new", package, 99, (None, None)), ecosystem="heron", day=10**20 + 123)
                 self.publish(update)
