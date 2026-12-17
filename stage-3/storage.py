@@ -1,0 +1,146 @@
+"""SQLite commit boundary and portable, bounded-block event archives."""
+
+import base64
+import binascii
+import hashlib
+import json
+import sqlite3
+import zlib
+
+
+_canonical = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def encode(value):
+    return _canonical.encode(value).encode()
+
+
+class Journal:
+    """One writer. A row holds one command or a batch of imported commands."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        # Let a multi-megabyte snapshot commit with one durable WAL write.
+        # This changes checkpoint frequency, never the commit sync policy.
+        self.db.execute("PRAGMA wal_autocheckpoint=8192")
+        self.db.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, record BLOB NOT NULL)")
+
+    def records(self):
+        for (record,) in self.db.execute("SELECT record FROM events ORDER BY seq"):
+            if record.startswith(b"@"):
+                yield from Archive.unpack(json.loads(record[1:]))
+            else:
+                yield record
+
+    def append(self, record):
+        with self.db:
+            self.db.execute("INSERT INTO events(record) VALUES (?)", (record,))
+
+    def replace(self, verified_export):
+        # A power loss cannot leave the new reset mixed with the old history.
+        snapshot = b"@" + verified_export
+        with self.db:
+            self.db.execute("DELETE FROM events")
+            self.db.execute("INSERT INTO events(record) VALUES (?)", (snapshot,))
+
+    def close(self):
+        self.db.close()
+
+
+_LEGACY = "exposure/1"
+_FORMAT = "exposure/2"
+# Everything before this record (except the reset) was answered by stage 1.
+# It lives inside the checksummed stream so repeated exports retain the cutoff.
+BEGIN_STAGE_2 = b"!2"
+_BLOCK = 256 * 1024
+
+
+class Archive:
+    """Compress full blocks once, off the export path. Cache the completed JSON."""
+
+    def __init__(self):
+        self.records = []
+        self._blocks = []
+        self._tail = bytearray()
+        self._export = None
+
+    @staticmethod
+    def _pack(raw):
+        return base64.b64encode(zlib.compress(raw, 3)).decode("ascii")
+
+    def append(self, record):
+        self.records.append(record)
+        self._export = None
+        self._tail.extend(record)
+        self._tail.append(10)
+        while len(self._tail) >= _BLOCK:
+            self._blocks.append(self._pack(self._tail[:_BLOCK]))
+            del self._tail[:_BLOCK]
+
+    @staticmethod
+    def _digest(blocks, format_name=_FORMAT):
+        digest = hashlib.sha256(format_name.encode())
+        for block in blocks:
+            digest.update(b"\n")
+            digest.update(block.encode("ascii"))
+        return digest.hexdigest()
+
+    def export(self):
+        if self._export is None:
+            blocks = self._blocks.copy()
+            if self._tail:
+                blocks.append(self._pack(self._tail))
+            self._export = encode({"format": _FORMAT, "blocks": blocks, "sha256": self._digest(blocks)})
+        return self._export
+
+    @classmethod
+    def read(cls, doc):
+        archive = cls()
+        archive.records = list(cls.unpack(doc))
+        # The complete blocks were already checked. Preserve them instead
+        # of deflating the entire history a second time on import.
+        archive._blocks = doc["blocks"].copy()
+        if archive._blocks:
+            tail = zlib.decompress(base64.b64decode(archive._blocks[-1]))
+            if len(tail) < _BLOCK:
+                archive._blocks.pop()
+                archive._tail.extend(tail)
+        if doc["format"] == _LEGACY and archive.records:
+            archive.append(BEGIN_STAGE_2)
+        return archive
+
+    @classmethod
+    def unpack(cls, doc):
+        # The checksum detects corruption. The service also validates every
+        # record and reconstructs a fresh domain before swapping live state.
+        if (type(doc) is not dict or doc.keys() != {"format", "blocks", "sha256"}
+                or doc["format"] not in (_LEGACY, _FORMAT) or type(doc["blocks"]) is not list):
+            raise ValueError("invalid archive")
+        blocks = doc["blocks"]
+        if any(type(s) is not str or len(s) > 2 * _BLOCK for s in blocks):
+            raise ValueError("invalid block")
+        if doc["sha256"] != cls._digest(blocks, doc["format"]):
+            raise ValueError("checksum")
+        partial = bytearray()
+        for index, block in enumerate(blocks):
+            try:
+                packed = base64.b64decode(block, validate=True)
+                stream = zlib.decompressobj()
+                raw = stream.decompress(packed, _BLOCK + 1)
+            except (zlib.error, binascii.Error) as exc:
+                raise ValueError("invalid compressed block") from exc
+            if (not stream.eof or stream.unused_data or stream.unconsumed_tail
+                    or not 0 < len(raw) <= _BLOCK
+                    or (index < len(blocks) - 1 and len(raw) != _BLOCK)
+                    or base64.b64encode(packed).decode("ascii") != block):
+                raise ValueError("invalid block boundary")
+            parts = raw.split(b"\n")
+            partial.extend(parts[0])
+            if len(parts) > 1:
+                yield bytes(partial)
+                yield from parts[1:-1]
+                partial = bytearray(parts[-1])
+        if partial:
+            raise ValueError("incomplete record")
