@@ -72,6 +72,7 @@ def parse(raw):
 
 
 _header = re.compile(r"[\t\x20-\x7e\x80-\xff]{1,200}")
+_encoded_token = re.compile(r"(?:[\x21-\x24\x26-\x7e]|%[0-9A-Fa-f]{2})+")
 
 
 def valid_key(key):
@@ -341,6 +342,26 @@ class Handler(BaseHTTPRequestHandler):
         values = self.headers.get_all(name, [])
         return values[0].strip(" \t") if len(values) == 1 else None
 
+    def authorization(self):
+        """Decode browser-escaped credentials only with a single explicit marker."""
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) != 1 or "\r" in auth[0] or "\n" in auth[0]:
+            return None
+        markers = self.headers.get_all("X-Exposure-Token-Encoding", [])
+        if not markers:
+            # Spaces in a token and literal percent sequences are significant.
+            return auth[0]
+        if len(markers) != 1 or markers[0].strip(" \t").lower() != "percent-utf8":
+            return None
+        scheme, _, text = auth[0].partition(" ")
+        if scheme.lower() != "bearer" or not _encoded_token.fullmatch(text):
+            return None
+        try:
+            # Percent decoding is strict UTF-8 and leaves literal plus signs intact.
+            return "Bearer " + unquote(text, errors="strict")
+        except UnicodeDecodeError:
+            return None
+
     def _body(self):
         def read(count):
             if count < 0:
@@ -394,7 +415,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self._body()
         try:
             status, body = self.server.service.handle(
-                self.command, self.path, self.single_header("Authorization"),
+                self.command, self.path, self.authorization(),
                 self.single_header("Idempotency-Key"), raw)
         except Exception:
             status, body = failure(Problem(500, "internal_error"))

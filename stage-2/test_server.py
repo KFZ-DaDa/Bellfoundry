@@ -1,6 +1,7 @@
 """Persistence, validation and transport checks, including the stage 1 wire format."""
 
 import base64
+from contextlib import contextmanager
 import hashlib
 from http.client import HTTPConnection
 import json
@@ -11,6 +12,7 @@ from struct import pack
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 import zlib
 
 from server import Service, Server, Session
@@ -502,34 +504,73 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.export(), original)
         self.assertEqual(self.post("/releases", RELEASE, key="z")[0], 201)
 
-    def test_chunked_upload_and_keep_alive(self):
+    @contextmanager
+    def connection(self):
         with Server(("127.0.0.1", 0), self.api) as httpd:
             worker = threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True)
             worker.start()
             conn = HTTPConnection(*httpd.server_address, timeout=3)
             try:
-                raw = encode(RELEASE)
-                headers = {"Authorization": "Bearer f", "Idempotency-Key": "a" * 200}
-                conn.request("POST", "/releases", iter([raw[:3], raw[3:]]),
-                             headers=headers, encode_chunked=True)
-                response = conn.getresponse()
-                self.assertEqual(response.status, 201)
-                self.assertEqual(json.loads(response.read())["release"], dict(RELEASE, ecosystem="plain"))
-                conn.request("GET", "/dashboard")
-                response = conn.getresponse()
-                self.assertEqual(response.status, 200)
-                self.assertEqual(response.headers.get_content_type(), "text/html")
-                self.assertEqual(response.headers.get_content_charset(), "utf-8")
-                self.assertEqual(response.read(), Path(__file__).with_name("dashboard.html").read_bytes())
-                conn.request("GET", "/health")
-                response = conn.getresponse()
-                self.assertEqual(response.status, 200)
-                response.read()
+                yield conn
             finally:
                 conn.close()
                 httpd.shutdown()
                 worker.join()
 
+    def test_chunked_upload_and_keep_alive(self):
+        with self.connection() as conn:
+            raw = encode(RELEASE)
+            headers = {"Authorization": "Bearer f", "Idempotency-Key": "a" * 200}
+            conn.request("POST", "/releases", iter([raw[:3], raw[3:]]),
+                         headers=headers, encode_chunked=True)
+            response = conn.getresponse()
+            self.assertEqual(response.status, 201)
+            self.assertEqual(json.loads(response.read())["release"], dict(RELEASE, ecosystem="plain"))
+            conn.request("GET", "/dashboard")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get_content_type(), "text/html")
+            self.assertEqual(response.headers.get_content_charset(), "utf-8")
+            self.assertEqual(response.read(), Path(__file__).with_name("dashboard.html").read_bytes())
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            response.read()
+
+    def test_bearer_transport_preserves_exact_identity(self):
+        with self.connection() as conn:
+            def summary(token, *markers):
+                conn.putrequest("GET", "/summary")
+                conn.putheader("Authorization", "Bearer " + token)
+                for marker in markers:
+                    conn.putheader("X-Exposure-Token-Encoding", marker)
+                conn.endheaders()
+                response = conn.getresponse()
+                response.read()
+                return response.status
+
+            mode = "percent-utf8"
+            for original in (" leading", "trailing ", " ", "\t", "\xa0both\xa0",
+                             "caf\xe9", "\u96ea\U0001f604", "a+b", "x\x00y", "a\r\nb"):
+                wire = quote(original, safe="")
+                for reverse in (False, True):
+                    ops, team = (wire, original) if reverse else (original, wire)
+                    reset = dict(RESET, ops_token=ops, teams=[{"team_id": "t", "token": team}])
+                    self.assertEqual(self.post("/_test/reset", reset)[0], 204)
+                    self.assertEqual(summary(wire, mode), 403 if reverse else 200)
+                    self.assertEqual(summary(wire), 200 if reverse else 403)
+                    self.assertEqual(summary(quote(wire, safe=""), mode), 200 if reverse else 403)
+            self.post("/_test/reset", dict(RESET, ops_token="a+b", feed_token="a b"))
+            self.assertEqual(summary("a+b", mode), 200)
+            self.assertEqual(summary("a+b "), 401)
+            self.assertEqual(summary("a+b", mode, mode), 401)
+            self.assertEqual(summary("a+b", ""), 401)
+            self.assertEqual(summary("a+b", "unknown"), 401)
+            self.assertEqual(summary("a+b", mode + ", " + mode), 401)
+            for malformed in ("%", "%A", "%xx", "%ff", "%c0%af", "%e2%82", "%ed%a0%80"):
+                self.post("/_test/reset", dict(RESET, ops_token=malformed))
+                self.assertEqual(summary(malformed), 200)
+                self.assertEqual(summary(malformed, mode), 401)
 
 if __name__ == "__main__":
     unittest.main()
