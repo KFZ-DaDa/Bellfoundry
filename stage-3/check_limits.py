@@ -207,18 +207,20 @@ def weekly(identical=False, pooled=False, contested=False):
     api.journal.close()
 
 
-def linked(sites):
+def linked(sites, dense_days=0):
     """A skewed scan in a cycle with a sharp cost boundary at 30 slots.
 
     Every release in the ring requires its successor at the same rank. A
     fix needs a rank above *every* installed package. By induction it must
     move all 30. The fleet can share exactly one destination per package.
+    In the dense variant require the next ten packages and request plans
+    against unchanged scans, so replay sees the same rollout many times.
     """
     api = Service(":memory:")
     ids = [f"d{i}" for i in range(sites)]
     names = [f"p-{i:02}" for i in range(30)]
     reset = dict(teams=[dict(team_id="t", token="team")],
-                 deployments=[dict(deployment_id=d, team_id="t", windows=[0, 1], criticality=4)
+                 deployments=[dict(deployment_id=d, team_id="t", windows=list(range(7)), criticality=4)
                               for d in ids], feed_token="f", ops_token="o", scanner_token="s")
     assert api.handle("POST", "/_test/reset", raw=encode(reset))[0] == 204
 
@@ -228,12 +230,14 @@ def linked(sites):
         assert result in (200, 201), path
         return data
 
+    width = 10 if dense_days else 1
     for j, name in enumerate(names):
         for r in range(100):
-            requirement = dict(package=names[(j + 1) % 30],
-                               range=dict(introduced=f"1.{r}.0", fixed=f"1.{r+1}.0"))
+            links = [dict(package=names[(j + offset) % 30],
+                          range=dict(introduced=f"1.{r}.0", fixed=f"1.{r+1}.0"))
+                     for offset in range(1, width + 1)]
             write("/releases", dict(day=0, ecosystem="wren", package=name,
-                                    version=f"1.{r}.0", requires=[requirement]))
+                                    version=f"1.{r}.0", requires=links))
         write("/advisories", dict(day=0, ecosystem="wren", package=name, advisory_id=f"risk{j}",
                                   severity=100, likelihood=0, ranges=[dict(introduced=None, fixed="1.33.0")]))
     current = {}
@@ -242,10 +246,12 @@ def linked(sites):
         current[did] = dict(zip(names, ranks))
         _scan(write, 0, did, {p: f"1.{r}.0" for p, r in current[did].items()}, ecosystem="wren")
 
-    for day, slots in enumerate((29, 30)):
+    slowest = 0
+    for day, slots in enumerate([30] * dense_days if dense_days else (29, 30)):
         start = perf_counter()
         data = write("/plans", {"day": day, "slots": slots}, "o")
         elapsed = perf_counter() - start
+        slowest = max(slowest, elapsed)
         jobs = json.loads(data)["plan"]["upgrades"]
         after = {d: installed.copy() for d, installed in current.items()}
         changed = set()
@@ -264,7 +270,10 @@ def linked(sites):
                     assert installed[p] == installed[q]
         fixed = sum(r >= 33 for installed in after.values() for r in installed.values())
         assert fixed == (0 if slots == 29 else sites * 30)
-        print(f"Cycle, {sites} deployments, {slots} slots, {fixed} closed, plan {elapsed:.3f} s", flush=True)
+        if not dense_days:
+            print(f"Cycle, {sites} deployments, {slots} slots, {fixed} closed, plan {elapsed:.3f} s", flush=True)
+    if dense_days:
+        print(f"{dense_days} dense rollouts of {sites * 30} upgrades, slowest {slowest:.3f} s", flush=True)
     status, archive = api.handle("GET", "/_test/export")
     assert status == 200
     start = perf_counter()
@@ -287,6 +296,7 @@ if __name__ == "__main__":
     parser.add_argument("--pooled", action="store_true", help="share slots across installations")
     parser.add_argument("--contested", action="store_true", help="vary shared capacity from 8 to 150")
     parser.add_argument("--linked", type=int, metavar="SITES", help="probe a 30-package cycle on 1–300 deployments")
+    parser.add_argument("--dense", action="store_true", help="replay repeated fleet-wide plans with ten links per release")
     args = parser.parse_args()
     if not 1 <= args.days <= 180:
         parser.error("days must be in [1, 180]")
@@ -294,6 +304,8 @@ if __name__ == "__main__":
         if not 1 <= args.linked <= 300:
             parser.error("linked site count must be in [1, 300]")
         linked(args.linked)
+    elif args.dense:
+        linked(300, args.days)
     elif args.contested:
         weekly(pooled=True, contested=True)
     elif args.weekly:

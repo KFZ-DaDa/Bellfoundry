@@ -366,9 +366,9 @@ class Recovery:
                 forbidden = set()
                 for ref in refs:
                     forbidden.update(self._ordered[groups[ref]][self._target[ref] - 1:])
-                by_selection[selection] = selected, forbidden
+                by_selection[selection] = selected, forbidden, selection
             rules.append(by_selection[selection])
-        return plain + len(shared), shared, rules, {}
+        return plain + len(shared), shared, rules, {}, set()
 
     def _check_dependencies(self, installed, selected):
         # A plan need only repair edges incident to an upgraded package.
@@ -403,12 +403,12 @@ class Recovery:
             if len(self._plan_rules) >= 4:
                 self._plan_rules.clear()
             self._plan_rules[packed] = self._compile_plan(packed)
-        used, shared, rules, exhausted = self._plan_rules[packed]
+        used, shared, rules, exhausted, verified = self._plan_rules[packed]
         if used > slots:
             raise ValueError("slot limit exceeded")
         domain = self.domain
         feasibility = None
-        for did, (selected, forbidden) in zip(self.book.deployments, rules):
+        for did, (selected, forbidden, selection) in zip(self.book.deployments, rules):
             installed = self.installed.get(did)
             if (not installed or day % 7 not in domain.deployments[did]["windows"]
                     or domain.frozen(did, day)):
@@ -418,7 +418,18 @@ class Recovery:
             if not selected.keys() <= installed.keys() or not forbidden.isdisjoint(installed.values()):
                 raise ValueError("illegal upgrade")
             if self._links and selected:
-                self._check_dependencies(installed, selected)
+                # Every edge is checked on the *final* releases. A repeated
+                # rollout with the same targets and untouched versions has
+                # the same incident edges, even if source versions differ.
+                # Membership and strict upgrades were rechecked above.
+                untouched = (() if len(selected) == len(installed) else
+                             tuple(r for g, r in installed.items() if g not in selected))
+                final = selection, untouched
+                if final not in verified:
+                    self._check_dependencies(installed, selected)
+                    if len(verified) >= 2048:
+                        verified.clear()
+                    verified.add(final)
             if used >= slots or len(selected) == len(installed):
                 continue
             if not any(self._closable[r] and g not in selected for g, r in installed.items()):
@@ -430,7 +441,7 @@ class Recovery:
             # With this exact catalog and plan (including all paid slots),
             # an identical installation and fixed local selection that had
             # no extension cannot gain one when capacity only decreases.
-            signature = self._ref_history[did][-1], tuple(selected.values())
+            signature = self._ref_history[did][-1], selection
             spare = slots - used
             if exhausted.get(signature, -1) >= spare:
                 continue

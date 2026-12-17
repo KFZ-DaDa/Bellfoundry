@@ -189,6 +189,33 @@ class HistoryCase(unittest.TestCase):
                     "day": day, "open_exposures": 8 if day >= 2 else 0, "risk": weight,
                     "exploited_open": int(day >= 10), "overdue": late})
 
+    def test_repeated_rollout_rechecks_changed_clients_and_libraries(self):
+        for body in [release("p", "1"), release("p", "2", requirement("lib", "2")),
+                     release("lib", "1"), release("lib", "2"),
+                     release("app", "1"), release("app", "2", requirement("p", None, "2"))]:
+            self.post("/releases", body)
+        self.scan("d", 0, {"p": "1", "lib": "2", "app": "1"})
+        self.post("/advisories", dict(advisory_id="a", package="p", ecosystem="heron",
+                                      day=0, severity=90, likelihood=0,
+                                      ranges=[dict(introduced=None, fixed="2")]))
+        plan = self.post("/plans", {"day": 0, "slots": 1}, "o")
+        self.assertEqual(plan["plan"]["upgrades"], [
+            dict(deployment_id="d", package="p", ecosystem="heron", version="2")])
+        original = self.get_raw("/_test/export")
+        records = list(Archive.unpack(json.loads(original)))
+        retry = json.loads(records[-1])
+        retry[2] = "next-plan"
+        retry[3]["day"] = 1
+        # Release references follow the order of publication above.
+        for refs, status in [("000000020004", 422), ("000000030005", 422),
+                             ("00000003", 204), ("000000030004", 204)]:
+            candidate = Archive()
+            for record in [*records, f"Sd 1 {refs} next-scan".encode(), encode(retry)]:
+                candidate.append(record)
+            self.post("/_test/import", candidate.export(), status=status)
+            self.assertEqual(self.get_raw("/_test/export"),
+                             original if status == 422 else candidate.export())
+
     def test_boundary_order_and_dependency_plan_revalidation(self):
         # Neither endpoint can move alone. The old client excludes the new
         # library and the new client requires it. An absent dependency on an

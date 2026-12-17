@@ -197,6 +197,7 @@ python -B check_limits.py --weekly
 python -B check_limits.py --weekly --pooled
 python -B check_limits.py --contested
 python -B check_limits.py --linked 1
+python -B check_limits.py --dense --days 180
 python -B check_limits.py --days 180 --pooled
 python -B check_history.py --days 180
 python -B check_history.py --parallel
@@ -217,7 +218,9 @@ identical installations, including 180,000 overdue exploited exposures.
 The contested check varies the shared budget from 8 to 150 slots.
 The linked check starts with inconsistent versions around a dependency
 cycle and compares 29 slots with 30. Pass up to 300 deployments to
-`--linked` to exercise shared slots across the fleet.
+`--linked` to exercise shared slots across the fleet. The dense check
+requests 180 full rollouts against unchanged scans with ten requirements
+per release. It then restores and compares the entire archive.
 
 The multi-day planning check verifies import, restart, sampled replies and
 archive equality. The history check compares saved end-of-day responses
