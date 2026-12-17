@@ -7,10 +7,11 @@ external releases, scans, flags, yanks, freezes, changes and daily capacity.
 import argparse
 from collections import defaultdict
 import random
+from time import perf_counter
 
 from domain import Domain, fix_by, version_key
 from planner import _plan, choose
-from solver import Network, bits
+from solver import Feasibility, Network, bits
 
 
 def starting_policy(state, day, slots):
@@ -112,10 +113,9 @@ def _scan(state, day, did, packages):
     state.apply("scans", did, {"day": day, "packages": items}, None)
 
 
-def _apply(state, day, slots, policy):
-    _, result = state.apply("plans", None, {"day": day, "slots": slots}, policy)
+def _check(state, day, slots, upgrades):
     used, pairs, changed = set(), set(), {}
-    for job in result["plan"]["upgrades"]:
+    for job in upgrades:
         did = job["deployment_id"]
         name = job["ecosystem"], job["package"]
         dep = state.deployments[did]
@@ -137,6 +137,13 @@ def _apply(state, day, slots, policy):
                 if (did, p) in pairs or (did, q) in pairs:
                     selected = version_key(versions[q], q[0])
                     assert (low is None or low <= selected) and (high is None or selected < high)
+    return used, changed
+
+
+def _apply(state, day, slots, policy):
+    _, result = state.apply("plans", None, {"day": day, "slots": slots}, policy)
+    _, changed = _check(state, day, slots, result["plan"]["upgrades"])
+    for did, versions in changed.items():
         _scan(state, day, did, versions)
     return state.read("summary", None, ("ops", None), {})["risk"]
 
@@ -257,6 +264,61 @@ def compare(policies, seeds, days=90, scenarios=SCENARIOS):
     return totals
 
 
+def stress(mode, eco, slots):
+    """Measure cold and repeated scheduling, excluding storage and HTTP.
+
+    Every test has 300 deployments, 9,000 installations, 3,000 releases and
+    180,000 open exposures. A scan may have pre-existing mismatches.
+    """
+    rng = random.Random(29)
+    deps = [{"deployment_id": f"d{i}", "team_id": "t", "windows": [0],
+             "criticality": 1 + i % 5} for i in range(300)]
+    state = Domain({"teams": [{"team_id": "t", "token": "team"}], "deployments": deps,
+                    "feed_token": "f", "scanner_token": "s", "ops_token": "o"})
+    names = [(eco, f"p{i}") for i in range(30)]
+    for i, p in enumerate(names):
+        for j in range(100):
+            if mode == "dense":
+                rules = [(names[(i + k + 1) % 30], max(0, j - 12), min(100, j + 13))
+                         for k in range(10)]
+            elif mode == "ring":
+                rules = [(names[(i + 1) % 30], j, j + 1)]
+            elif mode == "random":
+                peers = rng.sample([q for q in names if q != p], rng.choice([1, 3]))
+                rules = [(q, *sorted(rng.sample(range(101), 2))) for q in peers]
+            elif i % 3:
+                rules = [(names[i - i % 3], max(0, j - 5), min(100, j + 4))]
+            else:
+                rules = []
+            reqs = [{"package": q[1], "range": {"introduced": _v(q, low) if low else None,
+                                                 "fixed": _v(q, high) if high < 100 else None}}
+                    for q, low, high in rules]
+            state.apply("releases", None, dict(_record(p, _v(p, j)), day=0, requires=reqs), None)
+    for i in range(600):
+        p = names[i % 30]
+        ranges = [{"introduced": None, "fixed": _v(p, 50 + i % 50)}]
+        state.apply("advisories", None, {"ecosystem": eco, "package": p[1], "advisory_id": str(i),
+                                        "day": 0, "ranges": ranges, "severity": i % 100,
+                                        "likelihood": 0}, None)
+    for dep in deps:
+        _scan(state, 0, dep["deployment_id"], {p: _v(p, rng.randrange(33), True) for p in names})
+    assert state.read("summary", None, ("ops", None), {})["open_exposures"] == 180000
+    for day in (91, 98):
+        start = perf_counter()
+        _, result = state.apply("plans", None, {"day": day, "slots": slots}, choose)
+        elapsed = perf_counter() - start
+        upgrades = result["plan"]["upgrades"]
+        used, changed = _check(state, day, slots, upgrades)
+        if len(used) < slots:
+            check = Feasibility(state, used)
+            for did, dep in state.deployments.items():
+                fixed = {p: version_key(v, p[0]) for p, v in changed.get(did, {}).items()
+                         if v != dep["packages"][p]}
+                assert not check.can_add(did, fixed, slots - len(used))
+        print(mode, eco, day, len(upgrades), "upgrades", len(used), "slots",
+              f"{elapsed:.4f} s", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seeds", type=int, default=3)
@@ -264,9 +326,16 @@ if __name__ == "__main__":
     parser.add_argument("--days", type=int, default=90)
     parser.add_argument("--scenario", action="append", choices=SCENARIOS)
     parser.add_argument("--variants", action="store_true", help="include extra forecasting variants")
+    parser.add_argument("--stress", action="store_true", help="time large plans instead of quarters")
     args = parser.parse_args()
     if not 1 <= args.days <= 180 or args.seeds < 1:
         parser.error("supply positive --seeds and --days between 1 and 180")
-    policies = (starting_policy, net_today, preventive, newest, choose) if args.variants else (
-        starting_policy, net_today, choose)
-    compare(policies, range(args.start, args.start + args.seeds), args.days, args.scenario or SCENARIOS)
+    if args.stress:
+        for scenario in ("dense", "random", "ring", "sparse"):
+            stress(scenario, "plain", 1000)
+        stress("random", "heron", 40)
+        stress("ring", "wren", 29)
+    else:
+        policies = (starting_policy, net_today, preventive, newest, choose) if args.variants else (
+            starting_policy, net_today, choose)
+        compare(policies, range(args.start, args.start + args.seeds), args.days, args.scenario or SCENARIOS)

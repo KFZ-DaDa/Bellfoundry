@@ -217,6 +217,61 @@ class SolverTests(unittest.TestCase):
         self.assertFalse(check.can_add("d0", selected, 1))
         self.assertTrue(check.can_add("d0", selected, 2))
 
+    def test_replay_cache_tracks_the_feed_but_reads_each_installation(self):
+        case = Case(12, n=2, m=2, count=1)
+        p, q = case.names
+        case.here = {"d0": {p: 0, q: 0}}
+        case.yanks, case.issues = set(), {}
+        case.rules = {(p, 1): [(q, 1, 2)]}
+        state = case.state()
+
+        def feasible():
+            return Feasibility(state, set()).can_add("d0", {}, 2)
+
+        self.assertFalse(feasible())
+        case.issues = {"new": (p, {0}, 99)}
+        state.advisories = case.state().advisories
+        self.assertTrue(feasible())
+        state.yanked[q] = {key(q, 1)}
+        self.assertFalse(feasible())
+        state.deployments["d0"]["packages"][q] = version(q, 1)
+        self.assertTrue(feasible())
+        del state.deployments["d0"]["packages"][q]
+        self.assertFalse(feasible())
+        state.releases[p][key(p, 2)] = version(p, 2)
+        self.assertTrue(feasible())
+
+    def test_union_of_scan_domains_never_excludes_a_real_solution(self):
+        # The same set of installed packages with every possible 0/1 rank
+        # combination. A target may be current elsewhere in its group.
+        for seed in range(12):
+            case = Case(50 + seed, n=4, m=3)
+            case.here = {str(i): dict(zip(case.names, ranks))
+                         for i, ranks in enumerate(product(range(2), repeat=4))}
+            state = case.state()
+            options = {d: [r for r in case.options(d) if case.closes(d, r)] for d in case.here}
+            paid = {(p, 2) for p in case.names[:2] if (p, 2) not in case.yanks}
+            for spare in (3, 2, 1, 0):
+                check = Feasibility(state, {(p, key(p, j)) for p, j in paid})
+                for did, rows in options.items():
+                    expected = any(price(row, paid) <= spare for row in rows)
+                    self.assertEqual(check.can_add(did, {}, spare), expected, (seed, did, spare))
+
+    def test_staggered_cycle_propagates_the_fix_across_distinct_initial_ranks(self):
+        case = Case(15, n=30, m=2, count=1)
+        case.m = 100
+        case.yanks = set()
+        case.here = {"d0": {p: (5 * i + 11) % 33 for i, p in enumerate(case.names)}}
+        case.rules = {(p, j): [(case.names[(i + 1) % len(case.names)], j, j + 1)]
+                      for i, p in enumerate(case.names) for j in range(case.m)}
+        case.issues = {str(i): (p, set(range(33)), 100) for i, p in enumerate(case.names)}
+        state = case.state()
+        for a in state.advisories.values():
+            a["ranges"] = [{"introduced": None, "fixed": version(case.names[0], 33)}]
+        self.assertFalse(Feasibility(state, set()).can_add("d0", {}, 29))
+        self.assertEqual(choose(state, 0, 29), [])
+        self.assertEqual(len(choose(state, 0, 30)), 30)
+
     def test_exhaustive_extensions_with_mixed_paid_and_fixed_targets(self):
         checks = possible = 0
         for seed in range(100):
@@ -294,6 +349,19 @@ class SolverTests(unittest.TestCase):
         for u in plan:
             by_site.setdefault(u["deployment_id"], {})[u["ecosystem"], u["package"]] = 1
         self.assertTrue(all(case.legal(d, row) for d, row in by_site.items()))
+
+    def test_bulk_values_a_fix_needing_otherwise_unexposed_packages(self):
+        case = Case(0, n=16, m=2)
+        case.here = {str(i): dict.fromkeys(case.names, 0) for i in range(100)}
+        case.rules = {(p, 1): [(case.names[(i + 1) % 16], 1, 2)] for i, p in enumerate(case.names)}
+        case.issues = {"root": (case.names[0], {0}, 100)}
+        case.yanks = set()
+        state = case.state()
+        plan = choose(state, 0, 16)
+        self.assertEqual(len(plan), 16)
+        did, = {item["deployment_id"] for item in plan}
+        self.assertEqual(state.deployments[did]["criticality"], 5)
+        self.assertTrue(case.legal(did, {(u["ecosystem"], u["package"]): 1 for u in plan}))
 
 
 if __name__ == "__main__":

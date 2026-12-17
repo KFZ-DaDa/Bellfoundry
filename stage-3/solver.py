@@ -105,6 +105,29 @@ class Releases:
 class Network:
     """Compatibility shared by all installations of this feed revision."""
 
+    @classmethod
+    def cached(cls, state, lines=None):
+        """Keep one feed revision per use on this domain only.
+
+        Releases (including their requirements), yanks and advisories are
+        append-only. Exploit status does not affect feasibility. The planner
+        also prices advisories, so there the catalog objects identify the
+        complete scoring revision. Scans are always read from the caller.
+        """
+        if lines is None:
+            name = "_replay_network"
+            revision = (len(state.advisories),
+                        tuple((p, len(v), len(state.yanked.get(p, ())))
+                              for p, v in state.releases.items()))
+        else:
+            name = "_planning_network"
+            revision = tuple(lines.items())
+        cached = getattr(state, name, None)
+        if cached is None or cached[0] != revision:
+            cached = revision, cls(state, lines)
+            setattr(state, name, cached)
+        return cached[1]
+
     def __init__(self, state, lines=None):
         if lines is None:
             advisories = defaultdict(list)
@@ -126,6 +149,7 @@ class Network:
             self.names.extend([p] * len(line.keys))
             self.conflicts[p] = [0] * len(line.keys)
             events[p] = [0] * (len(line.keys) + 1)
+        ranges = {}
         for p, versions in getattr(state, "requirements", {}).items():
             if p not in lines:
                 continue
@@ -138,17 +162,25 @@ class Network:
                         self.absent[p] |= 1 << i
                         continue
                     needs[q] = needs.get(q, 0) | (1 << i)
-                    start, stop = _span(lines[q].keys, low, high)
-                    n = len(lines[q].keys)
-                    if start == 0 and stop == n:
+                    bounds = q, low, high
+                    entry = ranges.get(bounds)
+                    if entry is None:
+                        start, stop = _span(lines[q].keys, low, high)
+                        n = len(lines[q].keys)
+                        outside = ((1 << n) - 1) ^ ((1 << stop) - (1 << start))
+                        entry = ranges[bounds] = start, stop, outside << self.offsets[q]
+                    start, stop, forbidden = entry
+                    if not forbidden:
                         continue
-                    self.links[p][q] = self.offsets[q]
-                    self.links[q][p] = self.offsets[p]
-                    outside = ((1 << n) - 1) ^ ((1 << stop) - (1 << start))
-                    self.conflicts[p][i] |= outside << self.offsets[q]
-                    events[q][0] ^= release
-                    events[q][start] ^= release
-                    events[q][stop] ^= release
+                    if q not in self.links[p]:
+                        self.links[p][q] = self.offsets[q]
+                        self.links[q][p] = self.offsets[p]
+                    self.conflicts[p][i] |= forbidden
+                    changes = events[q]
+                    if start:
+                        changes[0] ^= release
+                        changes[start] ^= release
+                    changes[stop] ^= release
         for p, rows in self.conflicts.items():
             active = 0
             for i in range(len(rows)):
@@ -157,6 +189,7 @@ class Network:
         self._sites = {}
         self._layouts = {}
         self.common = {}
+        self.verdicts = {}
 
     def layout(self, packages):
         """Share package-presence checks across different versions of a stack."""
@@ -172,6 +205,8 @@ class Network:
                     mask &= ~required
             allowed[p] = mask
             edges[p] = [(q, offset) for q, offset in self.links[p].items() if q in packages]
+        if len(self._layouts) >= 600:
+            self._layouts.clear()
         self._layouts[names] = allowed, edges
         return allowed, edges
 
@@ -195,8 +230,46 @@ class Network:
     def site(self, packages):
         key = tuple(sorted((p, self.lines[p].position(v)) for p, v in packages.items()))
         if key not in self._sites:
+            if len(self._sites) >= 600:
+                self._sites.clear()
             self._sites[key] = Installation(self, dict(key))
         return self._sites[key]
+
+    def ruled_out(self, sites, paid, spare):
+        """Prove a group of uncommitted installations cannot fit a fix.
+
+        For identical package lists, union the domains and allow each package
+        to stay on ANY version seen in the group. This relaxes the problem:
+        every real solution is present. Only a contradiction for every root
+        can avoid an individual check. This helps large staggered fleets.
+        """
+        stacks = defaultdict(set)
+        for site in sites:
+            if spare < len(site.here):
+                stacks[tuple(site.here)].add(site)
+        impossible = set()
+        for names, stack in stacks.items():
+            if len(stack) < 8:
+                continue
+            domains, current, fixes = (dict.fromkeys(names, 0) for _ in range(3))
+            for site in stack:
+                for p, i in site.here.items():
+                    domains[p] |= site.domains[p]
+                    current[p] |= site.current[p]
+                    fixes[p] |= self.lines[p].closing(i) & site.domains[p]
+            # The unfiltered layout includes even edges that might have
+            # been pruned from a particular installation by locked packages.
+            edges = self.layout(domains)[1]
+            representative = next(iter(stack))
+            for p, targets in fixes.items():
+                if targets:
+                    initial = domains.copy()
+                    initial[p] = targets
+                    if representative.propagate(initial, current, edges, p, paid, spare, len(names)):
+                        break
+            else:
+                impossible.update(stack)
+        return impossible
 
 
 class Installation:
@@ -339,13 +412,23 @@ class Installation:
             return None
         initial = domains.copy()
         initial[p] = targets
-        # Even before choosing an exact version, a neighbor must move if
-        # *none* of these versions can coexist with its current one. Closing
-        # this implication transitively catches long cycles with too few
-        # slots in one pass instead of trying every destination separately.
+        forced = self.propagate(initial, self.current, self.edges, p, paid, spare, max_changes)
+        if forced:
+            return self._search(initial, forced, paid, spare, max_changes, {})
+        return None
+
+    def propagate(self, initial, current, edges, p, paid, spare, max_changes):
+        """Prune unsupported choices and return the set forced to move."""
+        # A neighbor can use only versions supported by some choice of a
+        # forced upgrade. Pass on the entire restriction, including to an
+        # already forced neighbor. In an equality cycle every package then
+        # inherits the fix's lower bound, even with staggered initial ranks.
+        # The queue grows only when at least one version is eliminated.
         forced = {p}
         queue = [p]
-        due = int(not (targets & paid.get(p, 0)))
+        due = int(not (initial[p] & paid.get(p, 0)))
+        if due > spare:
+            return None
         for x in queue:
             key = x, initial[x]
             unavoidable = self.common.get(key)
@@ -357,24 +440,28 @@ class Installation:
                         break
                 if len(self.common) < 8192:
                     self.common[key] = unavoidable
-            must_move = unavoidable & self.running
-            if not must_move:
+            if not unavoidable:
                 continue
-            if (not paid and len(domains) == len(self.domains)
-                    and must_move.bit_count() >= min(spare, max_changes)):
+            if (not paid and current is self.current and len(initial) == len(self.domains)
+                    and (unavoidable & self.running).bit_count() >= min(spare, max_changes)):
                 return None
-            for q, offset in self.edges[x]:
-                if q in forced or q not in initial or not (must_move >> offset) & self.current[q]:
+            for q, offset in edges[x]:
+                if q not in initial:
                     continue
-                initial[q] &= ~self.current[q]
-                if not initial[q]:
+                supported = initial[q] & ~(unavoidable >> offset)
+                if supported == initial[q]:
+                    continue
+                if not supported:
                     return None
-                forced.add(q)
-                queue.append(q)
-                due += not (initial[q] & paid.get(q, 0))
-                if due > spare or len(forced) > max_changes:
-                    return None
-        return self._search(initial, forced, paid, spare, max_changes, {})
+                initial[q] = supported
+                if not supported & current[q]:
+                    queue.append(q)
+                    if q not in forced:
+                        forced.add(q)
+                        due += not (supported & paid.get(q, 0))
+                        if due > spare or len(forced) > max_changes:
+                            return None
+        return forced
 
     def _search(self, domains, forced, paid, spare, left, dead):
         if len(forced) > left:
@@ -412,13 +499,19 @@ class Installation:
 
     def extension(self, fixed, paid, spare):
         domains = self.remaining(fixed)
-        for p, choices in domains.items():
+        for p in domains:
+            choices = domains[p]
             if choices != self.current[p]:
                 targets = self.lines[p].closing(self.here[p])
                 if targets & choices:
                     result = self.find(domains, p, targets, paid, spare)
                     if result:
                         return result
+                    # This package cannot close an exposure in ANY feasible
+                    # extension. Later roots cannot use those values either.
+                    if domains is self.domains:
+                        domains = domains.copy()
+                    domains[p] &= ~targets
         return None
 
 
@@ -431,17 +524,28 @@ class Feasibility:
 
     def __init__(self, state, paid):
         self.state = state
-        self.network = Network(state)
+        self.network = Network.cached(state)
         self.paid = defaultdict(int)
         for p, key in paid:
             if p[0] != "plain":
                 self.paid[p] |= 1 << self.network.lines[p].index[key]
-        self._results = {}
+        self._purchases = frozenset(self.paid.items())
+        self._results = self.network.verdicts
+        self._group_limit = -1
+        self._ruled_out = set()
 
     def can_add(self, did, selected, spare):
         site = self.network.site(self.state.deployments[did]["packages"])
         fixed = {p: self.network.lines[p].index[key] for p, key in selected.items()}
-        key = site, tuple(sorted(fixed.items())), spare
+        key = site, tuple(sorted(fixed.items())), spare, self._purchases
         if key not in self._results:
-            self._results[key] = site.extension(fixed, self.paid, spare) is not None
+            if len(self._results) >= 1024:
+                self._results.clear()
+            if (not fixed and self._group_limit < 0 and spare < len(site.here)
+                    and len(self.state.deployments) >= 8):
+                sites = (self.network.site(d["packages"]) for d in self.state.deployments.values())
+                self._ruled_out = self.network.ruled_out(sites, self.paid, spare)
+                self._group_limit = spare
+            excluded = not fixed and spare <= self._group_limit and site in self._ruled_out
+            self._results[key] = not excluded and site.extension(fixed, self.paid, spare) is not None
         return self._results[key]

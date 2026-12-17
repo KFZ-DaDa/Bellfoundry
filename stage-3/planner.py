@@ -161,6 +161,40 @@ class _Bids:
         keep = (flags << _BITS) - flags
         return diff & keep & ~self.guard
 
+    def _clean_target(self, day, scans, scales):
+        """Price a common clean target when every deadline is unambiguous.
+
+        A current exposure opened no later than the later of publication
+        and the last scan. When a whole group is certainly late (or early)
+        we can apply its multiplier by release once for every installation.
+        """
+        cat = self.catalog
+        target = cat.targets[-1]
+        if cat.masks[target] or not scans:
+            return False
+        last = max(scans[did] for _, did, _, _ in self.jobs)
+        end = day + max(gap for _, _, gap, _ in self.jobs) - 1
+        changes = [0] * (len(cat.cost) + 1)
+        for _, life, weight, published, spans in cat.terms:
+            if not weight or end <= published + life:
+                continue
+            if day <= max(published, last) + life:
+                return False
+            for a, b in spans:
+                changes[a] += 4 * weight
+                changes[b] -= 4 * weight
+        extra = 0
+        for i, cost in enumerate(cat.cost):
+            extra += changes[i]
+            changes[i] = cost + extra
+        self.winners = [target] * self.n
+        self.savings = [changes[i] * scale + cat.masks[i].bit_count()
+                        for (i, _, _, _), scale in zip(self.jobs, scales)]
+        self.current = _pack(self.savings)
+        if cat.name[0] != "plain":
+            self._choices.append((target, 0, (1 << (_BITS * self.n)) - 1))
+        return True
+
     def _price(self, exposures, day, urgency, scans):
         cat = self.catalog
         sources = [job[0] for job in self.jobs]
@@ -169,6 +203,8 @@ class _Bids:
         factors = [_factor(criticality, urgency, gap)
                    for _, _, gap, criticality in self.jobs]
         scales = [(factor * job[2]) << _SHIFT for factor, job in zip(factors, self.jobs)]
+        if self._clean_target(day, scans, scales):
+            return
         rate = _pack(scales)
         current = _pack([cat.cost[i] * scale + cat.masks[i].bit_count()
                          for i, scale in zip(sources, scales)])
@@ -733,6 +769,20 @@ def _bulk(network, sites, work, bids, urgency, slots):
                 wishes[did][p] = group.winners[k], group.savings[k]
 
     ranks, pooled, tables = {}, {}, []
+
+    def destination(site, p, available, scale):
+        cat = network.lines[p]
+        if p not in ranks:
+            ranks[p] = sorted(range(len(cat.keys)), key=lambda j: (
+                cat.cost[j], cat.masks[j].bit_count(), -j))
+        j = next(j for j in ranks[p] if (available >> j) & 1)
+        i = site.here[p]
+        # Charging the same rate to all current exposures is a lower
+        # bound. Any overdue exposure removed adds still more savings.
+        score = ((cat.cost[i] - cat.cost[j]) * scale
+                 + cat.masks[i].bit_count() - cat.masks[j].bit_count())
+        return j, score
+
     for did, (targets, gap, criticality) in work.items():
         site, goals = sites[did], wishes[did]
         factor = _factor(criticality, urgency, gap) * gap
@@ -742,11 +792,29 @@ def _bulk(network, sites, work, bids, urgency, slots):
                 cat = network.lines[p]
                 i = site.here[p]
                 goals[p] = cat.targets[-1], cat.cost[i] * scale + cat.masks[i].bit_count()
+        if len(goals) < len(site.here):
+            # Changes with no direct gain may be required by a favorite.
+            # Try a compatible destination for each such package once.
+            seen, forbidden = 0, 0
+            for p, (j, _) in goals.items():
+                seen |= 1 << (site.offsets[p] + site.here[p])
+                forbidden |= site.conflicts[p][j]
+            while needed := forbidden & site.running & ~seen:
+                seen |= needed
+                for i in bits(needed):
+                    p = network.names[i]
+                    available = site.domains[p] & ~(forbidden >> site.offsets[p])
+                    if available:
+                        goals[p] = destination(site, p, available, scale)
+                        forbidden |= site.conflicts[p][goals[p][0]]
         keep, proposals = {}, []
         blocked = site.blocked
         for part in _compatible_groups(site, goals, network, slots):
+            score = sum(goals[p][1] for p in part)
+            if score <= 0:
+                continue
             moves = {p: goals[p][0] for p in part}
-            proposals.append((moves, sum(goals[p][1] for p in part)))
+            proposals.append((moves, score))
             keep.update(moves)
             for p, j in moves.items():
                 blocked |= site.conflicts[p][j]
@@ -754,16 +822,7 @@ def _bulk(network, sites, work, bids, urgency, slots):
             available = site.domains[p] & ~site.current[p] & ~(blocked >> site.offsets[p])
             if not available:
                 continue
-            cat = network.lines[p]
-            if p not in ranks:
-                ranks[p] = sorted(range(len(cat.keys)), key=lambda j: (
-                    cat.cost[j], cat.masks[j].bit_count(), -j))
-            j = next(j for j in ranks[p] if (available >> j) & 1)
-            i = site.here[p]
-            # Charging the same rate to all current exposures is a lower
-            # bound. Any overdue exposure removed adds still more savings.
-            score = ((cat.cost[i] - cat.cost[j]) * scale
-                     + cat.masks[i].bit_count() - cat.masks[j].bit_count())
+            j, score = destination(site, p, available, scale)
             if score > 0:
                 proposals.append(({p: j}, score))
                 blocked |= site.conflicts[p][j]
@@ -781,14 +840,14 @@ def _bulk(network, sites, work, bids, urgency, slots):
 
 
 def _joint(domain, day, slots, catalogs, jobs, urgency, bids):
-    network = Network(domain, catalogs)
+    network = Network.cached(domain, catalogs)
     work = {}
     for p, entries in jobs.items():
         for _, did, gap, criticality in entries:
             work.setdefault(did, (set(), gap, criticality))[0].add(p)
     sites = {d: network.site(domain.deployments[d]["packages"]) for d in work}
-    volume = sum(len(catalogs[p].keys) * len(entries) for p, entries in jobs.items())
-    if volume > 60_000 or sum(len(row) for row in jobs.values()) > 1500:
+    volume = sum(len(catalogs[p].keys) for site in sites.values() for p in site.here)
+    if volume > 60_000 or sum(len(site.here) for site in sites.values()) > 1500:
         schedules = _bulk(network, sites, work, bids, urgency, slots)
     else:
         schedules = _schedules(network, sites, work, day, domain.exposures, urgency, slots)
@@ -812,6 +871,9 @@ def _joint(domain, day, slots, catalogs, jobs, urgency, bids):
     # upgrades on this site could have been included in the original set.
     # Thus each deployment needs only one visit, including zero-cost additions.
     impossible = set()
+    if len(used) < slots and len(sites) >= 8:
+        pending = (site for did, site in sites.items() if did not in selected)
+        impossible = {(site, ()) for site in network.ruled_out(pending, paid, slots - len(used))}
     for did, site in sites.items():
         while len(used) < slots and not work[did][0] <= selected[did].keys():
             problem = site, tuple(sorted(selected[did].items()))
