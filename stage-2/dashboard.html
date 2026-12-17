@@ -66,7 +66,7 @@ h1 { font-size: clamp(56px, 6.1vw, 90px); letter-spacing: -.044em; word-spacing:
 .button:hover .icon { transform: translateX(3px) }
 .note { margin-top: 15px; color: var(--muted); font-size: 13px; gap: 7px }
 .error { color: #a42c1d; margin-top: 13px; font-size: 15px; font-weight: 600 }
-.error:not([hidden]) + .note { display: none }
+.error:not([hidden]) ~ .note { display: none }
 .art { width: 100%; height: auto; display: block; overflow: visible; pointer-events: none }
 .globe { animation: arrive .65s ease-out both }
 @keyframes arrive { from { opacity: 0; transform: translateY(8px) } to { opacity: 1; transform: none } }
@@ -245,6 +245,7 @@ tbody tr:hover { background: #f0ede8 }
             </button>
           </div>
           <p class="error" data-testid="dashboard-error" id="error" role="alert" hidden></p>
+          <p class="note" id="breaks" hidden>Line breaks are preserved and shown as ␍ and ␊.</p>
           <p class="note"><svg class="icon" aria-hidden="true"><use href="#lock"/></svg>Your token is held in this tab only.</p>
         </form>
       </div>
@@ -353,6 +354,7 @@ const reveal = $(".reveal"), openLabel = $("#open span");
 const summary = [...document.querySelectorAll("[data-testid^='summary-']")];
 const columns = [...document.querySelectorAll("th")].map(th => th.textContent);
 let request = null;
+let multiline = null;
 
 // Orthographic projection of the visible meridians and parallels.
 function drawGlobe() {
@@ -460,13 +462,24 @@ function render(stats, page) {
 }
 async function readFleet() {
   request?.abort();
-  const value = token.value;
+  const value = multiline ?? token.value;
   const denied = "Enter a valid operations token to open the fleet.";
-  if (!value || /[\r\n]/.test(value) || value !== value.trim()) return reject(denied);
+  if (!value) return reject(denied);
+  // Fetch only accepts byte strings in header values and trims outer
+  // whitespace. Escape values it cannot carry literally. A separate
+  // marker keeps ordinary tokens such as "%20" distinct from a space.
+  const headers = {};
+  if (/[^\x20-\x7e]/.test(value) || value !== value.trim()) {
+    try { headers.Authorization = "Bearer " + encodeURIComponent(value); }
+    catch { return reject(denied); }
+    headers["X-Exposure-Token-Encoding"] = "percent-utf8";
+  } else {
+    headers.Authorization = "Bearer " + value;
+  }
   const controller = new AbortController();
   request = controller;
-  const options = { headers: { Authorization: "Bearer " + value }, signal: controller.signal,
-                    cache: "no-store", credentials: "omit", redirect: "error" };
+  const options = { headers, signal: controller.signal, cache: "no-store",
+                    credentials: "omit", redirect: "error" };
   async function get(url) {
     const result = await fetch(url, options);
     if (result.status === 401 || result.status === 403) throw new Error("denied");
@@ -499,19 +512,54 @@ $("#credentials").addEventListener("submit", event => { event.preventDefault(); 
 $(".refresh").addEventListener("click", readFleet);
 scope.addEventListener("change", readFleet);
 reveal.addEventListener("click", () => showToken(!token.classList.contains("visible")));
-token.addEventListener("input", () => {
+function edited() {
   const active = !fleet.hidden;
   clearFleet();
+  $("#breaks").hidden = multiline === null;
   if (active) token.focus();
+}
+function tokenPreview(value) {
+  return value.replaceAll("\r", "␍").replaceAll("\n", "␊");
+}
+// Single-line HTML inputs silently drop or replace pasted line breaks.
+// Preserve the original input and use one visible symbol per control so
+// the selection offsets remain the same even when the token is revealed.
+function insertLiteral(event, text) {
+  if (!event.cancelable || !text || (!multiline && !/[\r\n]/.test(text))) return;
+  event.preventDefault();
+  const value = multiline ?? token.value;
+  const start = token.selectionStart, end = token.selectionEnd;
+  const next = value.slice(0, start) + text + value.slice(end);
+  multiline = /[\r\n]/.test(next) ? next : null;
+  token.value = tokenPreview(next);
+  edited();
+  token.setSelectionRange(start + text.length, start + text.length);
+}
+token.addEventListener("paste", e => insertLiteral(e, e.clipboardData?.getData("text/plain")));
+token.addEventListener("beforeinput", e => insertLiteral(e, e.data));
+token.addEventListener("input", event => {
+  // Deleting part of a pasted value must not silently turn its other
+  // control characters into the literal symbols used for display.
+  if (multiline !== null && event.inputType?.startsWith("delete")) {
+    const start = token.selectionStart;
+    const end = start + multiline.length - token.value.length;
+    const next = multiline.slice(0, start) + multiline.slice(end);
+    multiline = tokenPreview(next) === token.value && /[\r\n]/.test(next) ? next : null;
+  } else {
+    multiline = null;
+  }
+  edited();
 });
-closeButton.addEventListener("click", () => {
+function lock() {
   clearFleet();
+  multiline = null;
+  $("#breaks").hidden = true;
   token.value = "";
   scope.value = "";
   showToken(false);
-  token.focus();
-});
-window.addEventListener("pagehide", () => { clearFleet(); token.value = ""; scope.value = ""; });
+}
+closeButton.addEventListener("click", () => { lock(); token.focus(); });
+window.addEventListener("pagehide", lock);
 </script>
 </body>
 </html>

@@ -34,6 +34,11 @@ token. The page uses only its own origin. The five totals cover the fleet.
 The ecosystem filter applies to the first 50 matching exposure rows.
 Refresh keeps the filter and token. Lock fleet clears the display and the
 token. A failed read clears all fleet data. The page uses no browser storage.
+The dashboard sends ordinary tokens directly as Bearer credentials. When
+the browser would trim or reject a token, it sends the percent-encoded
+UTF-8 bytes with an explicit `X-Exposure-Token-Encoding: percent-utf8`
+header. Without this marker the server treats percent signs literally.
+Pasted line breaks appear as ␍ and ␊ when revealing the token.
 
 ## API and state
 

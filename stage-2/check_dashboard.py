@@ -8,6 +8,7 @@ import argparse
 import json
 from pathlib import Path
 from threading import Thread
+from urllib.parse import quote
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -183,6 +184,42 @@ def test(page, api, origin, output):
     expect(table).to_be_hidden()
     assert not page.evaluate("localStorage.length || sessionStorage.length")
 
+    # A raw percent sequence and the character it encodes can belong to
+    # different principals. Check both directions without sharing identity.
+    for original in (" leading ", " ", "\t", "caf\u00e9", "\u96ea\U0001f604",
+                     "\x00inside", "a\r\nb", "x+y %20"):
+        wire = quote(original, safe="")
+        for ops, other in ((original, wire), (wire, original)):
+            doc = dict(teams=[dict(team_id="t", token=other)], deployments=[],
+                       feed_token="feed", scanner_token="scanner", ops_token=ops)
+            assert api.handle("POST", "/_test/reset", raw=encode(doc))[0] == 204
+            token.fill(other)
+            submit.click()
+            expect(error).to_be_visible()
+            expect(table).to_be_hidden()
+            token.fill(ops)
+            submit.click()
+            expect(by_id("summary-risk")).to_be_visible()
+            expect(error).to_be_hidden()
+            refresh.click()
+            expect(page.get_by_role("status")).to_contain_text("Fleet updated")
+            page.get_by_role("button", name="Lock fleet").click()
+            expect(token).to_have_value("")
+    # A preview symbol is just another valid literal token character.
+    # Backspace should preserve any remaining actual CR and LF.
+    doc = dict(teams=[dict(team_id="t", token="a␍␊b")], deployments=[],
+               feed_token="feed", scanner_token="scanner", ops_token="a\r\nb")
+    assert api.handle("POST", "/_test/reset", raw=encode(doc))[0] == 204
+    token.fill("a␍␊b")
+    submit.click()
+    expect(error).to_be_visible()
+    token.fill("a\r\nbx")
+    token.press("End")
+    token.press("Backspace")
+    submit.click()
+    expect(by_id("summary-risk")).to_be_visible()
+    page.get_by_role("button", name="Lock fleet").click()
+
 
 def run(output=None):
     api = Service(":memory:")
@@ -208,7 +245,7 @@ def run(output=None):
             assert not errors, errors
             context.close()
             browser.close()
-            print("Dashboard passed. Auth, 50-row ordering, filters, refresh, races, "
+            print("Dashboard passed. Exact token identities, 50-row ordering, filters, refresh, races, "
                   "exact dates, empty fleet, lock, 320–1440px layouts and same-origin requests.")
         finally:
             httpd.shutdown()
