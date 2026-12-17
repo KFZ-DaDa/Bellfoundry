@@ -124,6 +124,49 @@ class Moments(Checks):
         self.scan(3, 1)
         self.assertEqual(self.row()["opened_day"], 4)
 
+    def test_repeated_backfills_reuse_coverage_but_stop_at_each_sites_next_scan(self):
+        self.post("advisories", 0, **dict(advisory(), ranges=ranges(1, 2)))
+        for did in ("a", "b"):
+            self.post("scans", 0, did, packages=packages(p="0.0.1"))
+        self.scan(3, 1)
+        self.post("amendments", 4, "A", ranges=ranges(1))
+        self.post("amendments", 4, "A", ranges=ranges(1, 2))
+        self.post("scans", 5, "b", packages=packages(p="0.0.1"))
+        self.post("changes", 8, "a", criticality=2)
+
+        # Same late inventory, but only b still ran it at the day-4 gap.
+        pairs = ((("plain", "p"), "0.0.2"),)
+        for did in ("a", "b"):
+            self.state.replay_scan(did, 1, pairs)
+        self.assertEqual([self.state.exposures[d]["A"] for d in ("a", "b")], [0, 4])
+        self.assertEqual(self.row(as_of=6, known=7, deployment_id="b")["opened_day"], 0)
+        self.assertEqual(self.row(as_of=6, known=8, deployment_id="b")["opened_day"], 4)
+
+        # Move both ends of the correction window, then revisit an earlier
+        # date. A new same-day amendment must not erase the previous gap.
+        self.post("amendments", 9, "A", ranges=ranges(1))
+        self.post("amendments", 9, "A", ranges=ranges(1, 2))
+        self.state.replay_scan("a", 5, pairs)
+        self.state.replay_scan("b", 5, pairs)
+        self.assertEqual([self.state.exposures[d]["A"] for d in ("a", "b")], [9, 9])
+        self.assertEqual(self.row(as_of=8, deployment_id="b")["opened_day"], 4)
+        self.state.replay_scan("a", 0, pairs)
+        self.assertEqual(self.row(as_of=0, deployment_id="a")["version"], "0.0.2")
+        self.assertEqual(self.row(as_of=0, known=8, deployment_id="a")["version"], "0.0.1")
+        self.assertEqual(self.row(as_of=8, deployment_id="a")["opened_day"], 0)
+
+    def test_many_same_day_range_changes_still_break_continuity(self):
+        self.post("advisories", 0, **advisory())
+        self.scan(0, 1)
+        for _ in range(50):
+            self.post("amendments", 4, "A", ranges=ranges(1))
+            self.post("amendments", 4, "A", ranges=ranges(1, 2))
+        self.post("changes", 5, "a", windows=[3])
+        self.scan(1, 2)
+        self.scan(2, 2)
+        self.assertEqual(self.row(as_of=4, known=4)["opened_day"], 0)
+        self.assertEqual(self.row(as_of=4, known=5)["opened_day"], 4)
+
     def test_shared_inventory_refreshes_revised_matches_before_plan_or_acceptance(self):
         for name in ("q", "r"):
             self.post("releases", 0, package=name, version="0.0.1")

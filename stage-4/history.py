@@ -21,11 +21,11 @@ _first = itemgetter(0)
 
 @dataclass(slots=True)
 class _Inventory:
-    pairs: tuple
     packages: dict
     keys: dict
     revision: int = -1
     active: int = 0
+    window: tuple | None = None
 
 
 @dataclass(slots=True)
@@ -105,7 +105,9 @@ class DeploymentHistory:
         # At the first late write with this highest accepted day, save the
         # suffix it could alter. No later correction can touch the prefix.
         if not self._saved or self._saved[-1][0] < frontier:
-            start = bisect_left(self.events, frontier - LATE_DAYS, key=_day)
+            start = len(self.events)
+            if self.events and self.events[-1].day >= frontier - LATE_DAYS:
+                start = bisect_left(self.events, frontier - LATE_DAYS, key=_day)
             self._saved.append((frontier, start, self.events[start:]))
 
     def view(self, day, known):
@@ -289,41 +291,71 @@ class History:
             mask |= matches[key]
         return mask
 
-    def _correct(self, log, day, frontier, pairs, keys, active):
-        """Insert a late scan after all earlier requests of the same day.
+    def _rewind(self, item, first):
+        """Return the installation's mask and subsequent coverage transitions.
 
-        Undo range revisions back to the scan day on just this installation.
-        Replay their transitions until the next scan. Its final matches are
-        independent of this correction, but its opening dates need a new
-        continuity check across the first scan of that day.
+        Inventories recur across deployments. After the first pass, advance
+        the left edge through saved transitions and only rewind new feed
+        revisions. The table is independent of any deployment's scans.
+        """
+        end = item.revision
+        if first == end or not item.keys:
+            return item.active, ()
+        previous = item.window
+        if previous and previous[0] <= first <= previous[1]:
+            low, through, base, changes = previous
+            if first == low and end == through:
+                return base, changes
+            if changes and changes[0][0] < first:
+                offset = bisect_left(changes, first, key=_first)
+                base = changes[offset - 1][1]
+                changes = changes[offset:]
+        else:
+            through, base, changes = first, None, ()
+
+        active = item.active
+        newer = []
+        for i in range(end - 1, through - 1, -1):
+            revision = self._changes[i]
+            key = item.keys.get(revision.package)
+            if key is not None and bool(active & revision.bit) != _contains(revision.previous, key):
+                newer.append((i, active))
+                active ^= revision.bit
+        if base is None:
+            base = active
+        if newer:
+            changes += tuple(reversed(newer))
+        # Retain at most a small window per cached installation. A burst of
+        # amendments can still be applied without keeping their masks here.
+        item.window = (first, end, base, changes) if len(changes) <= 64 else None
+        return base, changes
+
+    def _correct(self, log, day, frontier, pairs, item):
+        """Insert after the last same-day request, up to the next scan.
+
+        The following scan's final matches are independent of this
+        correction. Check continuity across the first scan of its day.
         """
         log.remember(frontier)
         events = log.events
-        index = bisect_right(events, day, key=_day)
+        index = len(events)
+        if events and events[-1].day > day:
+            index = bisect_right(events, day, key=_day)
         stop = index
         while stop < len(events) and events[stop].scan.day != events[stop].day:
             stop += 1
         following = events[stop] if stop < len(events) else None
         limit = following.scan.first if following else len(self._changes)
         first = bisect_right(self._changes, day, key=_day)
-        transitions = []
-        end = len(self._changes) if keys else first
-        for i in range(end - 1, first - 1, -1):
-            revision = self._changes[i]
-            key = keys.get(revision.package)
-            if key is None:
-                continue
-            bit = revision.bit
-            if bool(active & bit) != _contains(revision.previous, key):
-                if i < limit:
-                    transitions.append((revision.day, active))
-                active ^= bit
+        active, transitions = self._rewind(item, first)
 
         tail = events[stop + 1:]
         del events[index:]
         _record(events, day, active, _Scan(day, pairs, first))
-        for when, mask in reversed(transitions):
-            _record(events, when, mask)
+        for i, mask in transitions:
+            if i >= limit:
+                break
+            _record(events, self._changes[i].day, mask)
         if following is not None:
             carried = events[-1].active
             if events[-1].day == following.day:
@@ -338,18 +370,16 @@ class History:
                                      event.started, event.common, _last_start(events)))
 
     def _snapshot(self, pairs, packages):
-        # Recovery shares immutable tuples of decoded pairs. Keep a strong
-        # reference to each tuple so its identity is unique while cached.
-        # New requests build fresh tuples and use their contents instead.
-        key = id(pairs) if packages is None else pairs
-        item = self._inventory.get(key)
+        # Exact spellings identify an inventory even if recovery has
+        # re-decoded the same scan after a catalog change.
+        item = self._inventory.get(pairs)
         if item is None:
             if len(self._inventory) >= 2048:
                 self._inventory.clear()
             if packages is None:
                 packages = dict(pairs)
             keys = {p: version_key(v, p[0]) for p, v in pairs}
-            item = self._inventory[key] = _Inventory(pairs, packages, keys)
+            item = self._inventory[pairs] = _Inventory(packages, keys)
         revision = len(self._changes)
         if item.revision != revision:
             # When few advisories have changed it is cheaper to refresh
@@ -373,7 +403,7 @@ class History:
         if latest:
             self._installed[did] = keys
         if day < frontier:
-            self._correct(log, day, frontier, pairs, keys, active)
+            self._correct(log, day, frontier, pairs, item)
             self._dirty.add(did)
         else:
             before = events[-1].active if events else 0
