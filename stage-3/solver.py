@@ -224,8 +224,8 @@ class Network:
         for j in bits(line.live & ~self.absent[p]):
             signature = (line.masks[j], self.conflicts[p][j],
                          tuple(bool(required & (1 << j)) for required in needs))
-            groups.setdefault(signature, []).append(j)
-        return {items[-1]: items for items in groups.values()}
+            groups[signature] = j
+        return sum(1 << j for j in groups.values())
 
     def site(self, packages):
         key = tuple(sorted((p, self.lines[p].position(v)) for p, v in packages.items()))
@@ -313,14 +313,26 @@ class Installation:
         return {p: mask & ~(blocked >> self.offsets[p])
                 for p, mask in self.domains.items() if p not in fixed}
 
+    def _unchanged(self, domains):
+        if len(domains) == len(self.domains):
+            return self.blocked
+        blocked = 0
+        for q in domains:
+            blocked |= self.conflicts[q][self.here[q]]
+        return blocked
+
     def singles(self, domains, p, targets=-1):
         """Destinations possible without moving any further neighbor."""
-        blocked = self.blocked
-        if len(domains) != len(self.domains):
-            blocked = 0
-            for q in domains:
-                blocked |= self.conflicts[q][self.here[q]]
-        return domains[p] & targets & ~self.current[p] & ~(blocked >> self.offsets[p])
+        return domains[p] & targets & ~self.current[p] & ~(self._unchanged(domains) >> self.offsets[p])
+
+    def direct_fixes(self, domains):
+        blocked = self._unchanged(domains)
+        for p, choices in domains.items():
+            allowed = choices & ~self.current[p] & ~(blocked >> self.offsets[p])
+            if allowed:
+                targets = self.lines[p].closing(self.here[p]) & allowed
+                if targets:
+                    yield p, targets
 
     def _assign(self, domains, forced, p, j):
         """Propagate one upgrade, retaining only unassigned packages."""
@@ -380,7 +392,9 @@ class Installation:
                         continue
                     if limit <= 0:
                         return
-                    limit -= 1
+                    # Dense catalogs cost more per branch, since assigning
+                    # one package visits every incident compatibility edge.
+                    limit -= 4 + len(self.edges[p])
                     branch = self._assign(domains, forced, p, j)
                     if branch:
                         picked[p] = j
@@ -475,30 +489,42 @@ class Installation:
         free = choices & paid.get(p, 0)
         if free and due == spare:
             choices = free
-        for batch, cost in ((free, 0), (choices & ~free, 1)):
-            for j in bits(batch):
-                branch = self._assign(domains, forced, p, j)
-                if not branch:
-                    continue
-                child, pending = branch
-                if not pending:
-                    return {p: j}
-                # Different versions with identical effects leave exactly
-                # the same subproblem. Bound cache space, never the proof.
-                key = tuple(child.items())
-                budget = spare - cost
-                if dead.get(key, -1) >= budget:
-                    continue
-                result = self._search(child, pending, paid, budget, left - 1, dead)
-                if result is not None:
-                    result[p] = j
-                    return result
-                if len(dead) < 4096:
-                    dead[key] = budget
+        # Prefer releases that force the fewest additional changes. A cheap
+        # prepaid choice can otherwise lead into a large, avoidable cascade.
+        order = bits(choices)
+        if choices.bit_count() > 1:
+            optional = sum(1 << (self.offsets[q] + self.here[q]) for q in domains if q not in forced)
+            order = sorted(order, key=lambda j: (
+                (self.conflicts[p][j] & optional).bit_count(), not (free & (1 << j))))
+        for j in order:
+            branch = self._assign(domains, forced, p, j)
+            if not branch:
+                continue
+            child, pending = branch
+            if not pending:
+                return {p: j}
+            # Different versions with identical effects leave exactly
+            # the same subproblem. Bound cache space, never the proof.
+            key = tuple(child.items())
+            budget = spare if free & (1 << j) else spare - 1
+            if dead.get(key, -1) >= budget:
+                continue
+            result = self._search(child, pending, paid, budget, left - 1, dead)
+            if result is not None:
+                result[p] = j
+                return result
+            if len(dead) < 4096:
+                dead[key] = budget
         return None
 
     def extension(self, fixed, paid, spare):
         domains = self.remaining(fixed)
+        for p, targets in self.direct_fixes(domains):
+            free = targets & paid.get(p, 0)
+            if spare or free:
+                return {p: next(bits(free or targets))}
+        if spare < 2 and not paid:
+            return None
         for p in domains:
             choices = domains[p]
             if choices != self.current[p]:

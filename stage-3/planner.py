@@ -634,7 +634,7 @@ def _knapsack(tables, slots):
     others = [row for row in tables if row[-1][0] > 1]
     # Use a prefix of the best independent single-slot moves. This avoids a
     # large dynamic program on a fleet of thousands of plain installations.
-    if slots * sum(map(len, others)) > 500_000:
+    if slots * sum(map(len, others)) > 100_000:
         bids = [(i, item) for i, row in enumerate(tables) for item in row]
         bids.sort(key=lambda b: -b[1][1] * 1024 // b[1][0])
         taken, selected = 0, {}
@@ -687,7 +687,7 @@ def _choices(site, part, masks, opened, day, gap, factor, slots, budget):
 
 
 def _schedules(network, sites, work, day, exposures, urgency, slots):
-    reps = {p: sum(1 << j for j in network.representatives(p)) for p in network.lines}
+    reps = {p: network.representatives(p) for p in network.lines}
 
     groups = {p: part[0] for part in _components(network.lines, network.links) for p in part}
     tables, pooled = [], defaultdict(list)
@@ -701,7 +701,7 @@ def _schedules(network, sites, work, day, exposures, urgency, slots):
             if not targets.isdisjoint(part):
                 tasks.append((did, part, masks, gap, factor))
 
-    budget = max(10, min(4096, 45_000 // max(1, len(tasks))))
+    budget = max(16, min(8192, 36_000 // max(1, len(tasks))))
     for did, part, masks, gap, factor in tasks:
         plain = part[0][0] == "plain"
         row = {}
@@ -717,7 +717,7 @@ def _schedules(network, sites, work, day, exposures, urgency, slots):
                 tables.append(_frontier(row))
             else:
                 pooled[groups[part[0]]].append((did, row))
-    budget = 120_000 // max(1, len(pooled))
+    budget = 30_000 // max(1, len(pooled))
     for rows in pooled.values():
         tables.append(_pool(rows, slots, budget))
     return _knapsack(tables, slots)
@@ -847,7 +847,8 @@ def _joint(domain, day, slots, catalogs, jobs, urgency, bids):
             work.setdefault(did, (set(), gap, criticality))[0].add(p)
     sites = {d: network.site(domain.deployments[d]["packages"]) for d in work}
     volume = sum(len(catalogs[p].keys) for site in sites.values() for p in site.here)
-    if volume > 60_000 or sum(len(site.here) for site in sites.values()) > 1500:
+    # Count the unexposed support packages as well as the requested fixes.
+    if volume > 9_000 or sum(len(site.here) for site in sites.values()) > 1_000:
         schedules = _bulk(network, sites, work, bids, urgency, slots)
     else:
         schedules = _schedules(network, sites, work, day, domain.exposures, urgency, slots)
@@ -874,6 +875,28 @@ def _joint(domain, day, slots, catalogs, jobs, urgency, bids):
     if len(used) < slots and len(sites) >= 8:
         pending = (site for did, site in sites.items() if did not in selected)
         impossible = {(site, ()) for site in network.ruled_out(pending, paid, slots - len(used))}
+    # Before proving a difficult bundle necessary, take affordable direct
+    # fixes anywhere in the fleet that introduce no new exposure. Changes
+    # made during a walk must be compatible with one another too.
+    for did, site in sites.items():
+        if len(used) == slots:
+            break
+        if (did not in selected and (site, ()) in impossible) or work[did][0] <= selected[did].keys():
+            continue
+        blocked = 0
+        for p, choices in site.direct_fixes(site.remaining(selected[did])):
+            choices &= ~(blocked >> site.offsets[p])
+            cat = catalogs[p]
+            current = cat.masks[site.here[p]]
+            while choices:
+                j = choices.bit_length() - 1
+                if not cat.masks[j] & ~current:
+                    accept(did, {p: j})
+                    blocked |= site.conflicts[p][j]
+                    break
+                choices ^= 1 << j
+            if len(used) == slots:
+                break
     for did, site in sites.items():
         while len(used) < slots and not work[did][0] <= selected[did].keys():
             problem = site, tuple(sorted(selected[did].items()))

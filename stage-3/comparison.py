@@ -264,15 +264,15 @@ def compare(policies, seeds, days=90, scenarios=SCENARIOS):
     return totals
 
 
-def stress(mode, eco, slots):
+def stress(mode, eco, slots, count=300):
     """Measure cold and repeated scheduling, excluding storage and HTTP.
 
-    Every test has 300 deployments, 9,000 installations, 3,000 releases and
-    180,000 open exposures. A scan may have pre-existing mismatches.
+    The full test has 300 deployments, 9,000 installations, 3,000 releases
+    and 180,000 open exposures. Scans may have pre-existing mismatches.
     """
     rng = random.Random(29)
     deps = [{"deployment_id": f"d{i}", "team_id": "t", "windows": [0],
-             "criticality": 1 + i % 5} for i in range(300)]
+             "criticality": 1 + i % 5} for i in range(count)]
     state = Domain({"teams": [{"team_id": "t", "token": "team"}], "deployments": deps,
                     "feed_token": "f", "scanner_token": "s", "ops_token": "o"})
     names = [(eco, f"p{i}") for i in range(30)]
@@ -302,7 +302,7 @@ def stress(mode, eco, slots):
                                         "likelihood": 0}, None)
     for dep in deps:
         _scan(state, 0, dep["deployment_id"], {p: _v(p, rng.randrange(33), True) for p in names})
-    assert state.read("summary", None, ("ops", None), {})["open_exposures"] == 180000
+    assert state.read("summary", None, ("ops", None), {})["open_exposures"] == count * 600
     for day in (91, 98):
         start = perf_counter()
         _, result = state.apply("plans", None, {"day": day, "slots": slots}, choose)
@@ -315,7 +315,7 @@ def stress(mode, eco, slots):
                 fixed = {p: version_key(v, p[0]) for p, v in changed.get(did, {}).items()
                          if v != dep["packages"][p]}
                 assert not check.can_add(did, fixed, slots - len(used))
-        print(mode, eco, day, len(upgrades), "upgrades", len(used), "slots",
+        print(mode, eco, count, "deployments on day", day, len(upgrades), "upgrades", len(used), "slots",
               f"{elapsed:.4f} s", flush=True)
 
 
@@ -335,6 +335,8 @@ if __name__ == "__main__":
             stress(scenario, "plain", 1000)
         stress("random", "heron", 40)
         stress("ring", "wren", 29)
+        stress("random", "heron", 29, 20)
+        stress("dense", "plain", 47, 3)
     else:
         policies = (starting_policy, net_today, preventive, newest, choose) if args.variants else (
             starting_policy, net_today, choose)
