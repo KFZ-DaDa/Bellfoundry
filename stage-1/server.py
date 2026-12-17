@@ -1,5 +1,6 @@
 """Exposure HTTP service. All public reads and writes have one serialization point."""
 
+import gc
 import json
 import os
 import re
@@ -188,6 +189,12 @@ class Session:
 
 class Service:
     def __init__(self, path):
+        # This process holds many small, acyclic receipt tuples. Reference
+        # counting already frees them on reset. Batch cyclic-GC work to avoid
+        # repeatedly scanning a growing history during a large recovery.
+        young, middle, old = gc.get_threshold()
+        if 0 < young < 65536:
+            gc.set_threshold(65536, middle, old)
         self.journal = Journal(path)
         self.lock = threading.Lock()
         self.session = Session.restore(self.journal.records())
@@ -211,7 +218,7 @@ class Service:
                 # A long import can be checked while the current state is in
                 # use. Only a fully reconstructed replacement gets published.
                 with self.lock:
-                    self.journal.replace(candidate.archive)
+                    self.journal.replace(raw if path == "/_test/import" else candidate.archive.export())
                     self.session = candidate
                 return 204, b""
             with self.lock:

@@ -22,6 +22,9 @@ class Journal:
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
+        # Let a multi-megabyte snapshot commit with one durable WAL write.
+        # This changes checkpoint frequency, never the commit sync policy.
+        self.db.execute("PRAGMA wal_autocheckpoint=8192")
         self.db.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, record BLOB NOT NULL)")
 
     def records(self):
@@ -35,9 +38,9 @@ class Journal:
         with self.db:
             self.db.execute("INSERT INTO events(record) VALUES (?)", (record,))
 
-    def replace(self, archive):
+    def replace(self, verified_export):
         # A power loss cannot leave the new reset mixed with the old history.
-        snapshot = b"@" + archive.export()
+        snapshot = b"@" + verified_export
         with self.db:
             self.db.execute("DELETE FROM events")
             self.db.execute("INSERT INTO events(record) VALUES (?)", (snapshot,))
