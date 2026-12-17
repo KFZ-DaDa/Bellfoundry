@@ -329,6 +329,24 @@ class Domain:
         self.exposures[did][aid] = day
         self._adjust(aid, day, self.deployments[did]["criticality"], 1)
 
+    def restore_scan(self, did, packages, last_scan_day, opened):
+        """Install a validated final scan once, after all advisory and change events."""
+        dep = self.deployments[did]
+        if dep["last_scan_day"] is not None:
+            raise ValueError("deployment already scanned")
+        dep["packages"] = packages.copy()
+        dep["last_scan_day"] = last_scan_day
+        for package, version in packages.items():
+            self._installed.setdefault(package, {})[did] = version
+            self._matches.setdefault(package, {}).setdefault(version, set())
+
+        # Reverse history already found every match. Share those IDs by version,
+        # but account for each deployment's own uninterrupted opening dates.
+        for aid, day in opened.items():
+            package = self.advisories[aid]["package"]
+            self._matches[package][packages[package]].add(aid)
+            self._open(did, aid, day)
+
     def _matching(self, package, version):
         if version is None:
             return set()

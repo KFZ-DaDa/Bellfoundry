@@ -219,6 +219,41 @@ class State(Checks):
         self.assertEqual(self.page()["exposures"][0]["fix_by"], 62)
         self.assertEqual(self.summary()["risk"], 4250)
 
+    def test_restore_scan_preserves_original_deadline_and_future_transitions(self):
+        for version in ("1.0.0", "1.0.1"):
+            self.post("releases", 0, package="p", version=version)
+        self.post("advisories", 0, **advisory(severity=90, ranges=[(None, "1.0.1")]))
+        self.post("changes", 8, "a", criticality=5)
+        self.state.restore_scan("a", {"p": "1.0.0"}, 2, {"A": 0})
+        dep = self.state.read("deployment", "a", OPS, {})["deployment"]
+        self.assertEqual((dep["last_scan_day"], dep["packages"]), (2, packages(p="1.0.0")))
+        row, = self.page()["exposures"]
+        self.assertEqual((row["opened_day"], row["fix_by"], row["overdue"]), (0, 7, True))
+        self.assertEqual(self.summary(), {"day": 8, "open_exposures": 1, "overdue": 1,
+                                         "exploited_open": 0, "risk": 2250})
+        self.post("exploited", 9, "A")
+        self.assertEqual(self.summary()["risk"], 22500)
+        self.post("scans", 10, "a", packages=packages(p="1.0.1"))
+        self.assertEqual(self.page()["exposures"], [])
+        self.assertEqual(self.summary(), {"day": 10, "open_exposures": 0, "overdue": 0,
+                                         "exploited_open": 0, "risk": 0})
+
+    def test_restore_scan_shares_version_matches_but_keeps_distinct_dates(self):
+        self.post("releases", 0, package="p", version="1.0.0")
+        self.post("releases", 0, package="q", version="2.0.0")
+        self.post("advisories", 0, **advisory(severity=90))
+        self.post("exploited", 8, "A")
+        self.state.restore_scan("a", {"p": "1.0.0", "q": "2.0.0"}, 7, {"A": 0})
+        self.state.restore_scan("b", {"p": "1.0.0"}, 7, {"A": 7})
+        self.assertEqual(self.summary(), {"day": 8, "open_exposures": 2, "overdue": 1,
+                                         "exploited_open": 2, "risk": 9900})
+        self.post("advisories", 8, **advisory("B", "q", 40))
+        self.assertEqual(self.state.exposures["a"], {"A": 0, "B": 8})
+        self.post("changes", 9, "b", criticality=4)
+        self.post("scans", 9, "a", packages=[])
+        self.assertEqual(self.summary(), {"day": 9, "open_exposures": 1, "overdue": 0,
+                                         "exploited_open": 1, "risk": 3600})
+
     def test_deadlines_and_day_only_changes(self):
         self.post("releases", 0, package="p", version="0.0.0")
         self.post("scans", 0, "b", packages=packages(p="0.0.0"))
