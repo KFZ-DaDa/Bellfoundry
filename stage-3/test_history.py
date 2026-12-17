@@ -189,6 +189,25 @@ class HistoryCase(unittest.TestCase):
                     "day": day, "open_exposures": 8 if day >= 2 else 0, "risk": weight,
                     "exploited_open": int(day >= 10), "overdue": late})
 
+    def test_scan_at_change_survives_an_earlier_plan_and_later_scan(self):
+        for item in [release("lib", "1"), release("lib", "2"),
+                     release("app", "1", requirement("lib", None, "2"))]:
+            self.post("/releases", item)
+        self.post("/advisories", dict(advisory_id="a", package="lib", ecosystem="heron",
+                                      day=0, severity=90, likelihood=0,
+                                      ranges=[dict(introduced=None, fixed="2")]))
+        self.scan("d", 0, {"lib": "1.0", "app": "1"})
+        self.assertEqual(self.post("/plans", {"day": 0, "slots": 1}, "o")["plan"]["upgrades"], [])
+        self.scan("d", 1, {"lib": "2.0.0"})
+        path = "/deployments/d/changes"
+        change = {"day": 2, "windows": [1, 2, 6]}
+        expected = self.post(path, change, "o", 200, key="change-1")
+        self.scan("d", 3, {})
+        self.transfer()
+        self.assertEqual(self.post(path, change, "o", 200, key="change-1"), expected)
+        self.assertEqual(json.loads(self.get_raw("/deployments/d?as_of=2")), expected)
+        self.assertEqual(json.loads(self.get_raw("/deployments/d"))["deployment"]["packages"], [])
+
     def test_repeated_rollout_rechecks_changed_clients_and_libraries(self):
         for body in [release("p", "1"), release("p", "2", requirement("lib", "2")),
                      release("lib", "1"), release("lib", "2"),

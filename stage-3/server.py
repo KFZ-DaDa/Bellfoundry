@@ -199,19 +199,22 @@ class Session:
             session.archive = archive
         recovery = Recovery(session)
         scans = session.replies["scanner", None]
-        deployments = {did.encode(): did for did in session.domain.deployments}
+        deployments = {b"S" + did.encode(): did for did in session.domain.deployments}
         for record in records:
             if archive is None:
                 session.archive.append(record)
-            if record in (BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1):
-                recovery.upgrade(record)
-                continue
             if record.startswith(b"S"):
                 name, raw_day, refs, raw_key = record.split(b" ", 3)
-                ident, key = deployments.get(name[1:]), raw_key.decode("latin1")
-                if ident is None or not valid_key(key) or key in scans:
+                ident, key = deployments.get(name), raw_key.decode("latin1")
+                # ASCII alphanumerics need only the length check. Use the
+                # full header grammar for punctuation and embedded whitespace.
+                simple = len(raw_key) <= 200 and raw_key.isalnum()
+                if ident is None or key in scans or not (simple or valid_key(key)):
                     raise ValueError("bad scan command")
                 scans[key] = record, recovery.scan(ident, raw_day, refs)
+                continue
+            if record in (BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1):
+                recovery.upgrade(record)
                 continue
             event = parse(record)
             if type(event) is not list or len(event) not in (4, 5):

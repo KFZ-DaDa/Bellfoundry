@@ -8,9 +8,9 @@ release references, so recovery doesn't have to rerun the scheduling policy.
 from binascii import hexlify, unhexlify
 from collections import defaultdict
 from operator import itemgetter
-from struct import iter_unpack, pack, unpack
+from struct import Struct, iter_unpack, pack
 
-from domain import package_id, version_key
+from domain import package_id, package_view, version_key
 from solver import Feasibility, intervals
 from storage import BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1, encode
 
@@ -36,6 +36,7 @@ class Releases:
         self.refs = {}
         self._alias_ids = {}
         self._scan_items = {}
+        self._scan_readers = {}
 
     def add(self, body):
         name, version = package_id(body), body["version"]
@@ -136,9 +137,14 @@ class Releases:
         if len(packed) > 4 * len(self.group_ids):
             raise ValueError("too many scan references")
         raw = unhexlify(packed)
-        if len(raw) % 2 or hexlify(raw) != packed:
+        size = len(raw)
+        if size % 2 or hexlify(raw) != packed:
             raise ValueError("bad scan references")
-        codes = unpack(f">{len(raw) // 2}H", raw)
+        # Scans often change versions while keeping the same package count.
+        reader = self._scan_readers.get(size)
+        if reader is None:
+            reader = self._scan_readers[size] = Struct(f">{size // 2}H").unpack
+        codes = reader(raw)
         if legacy and (sep or max(codes, default=0) > _REFERENCE):
             raise ValueError("unexpected stage 1 scan flags")
         if not sep:
@@ -210,13 +216,37 @@ class PlanReceipt:
         return 201, encode({"plan": {**body, "upgrades": upgrades}})
 
 
+class _SavedScan:
+    """Share decoded release entries across scans, preserving every alias.
+
+    Historical reads iterate package/version pairs on demand. Compute the
+    affected set only once per shared inventory, after the last publication.
+    """
+
+    __slots__ = ("entries", "mask")
+
+    def __init__(self, entries):
+        self.entries = entries
+        self.mask = None
+
+    def __iter__(self):
+        return map(itemgetter(3), self.entries)
+
+    def coverage(self, masks):
+        if self.mask is None:
+            active = 0
+            for entry in self.entries:
+                active |= masks[entry[1]]
+            self.mask = active
+        return self.mask
+
+
 class Recovery:
     """Validate scan/plan histories before making restored state visible."""
 
     def __init__(self, session):
         self.domain = session.domain
         self.book = session.book
-        self._ref_history = defaultdict(list)
         self.installed = {}
         self.receipts = {}
         self.stage = 1
@@ -255,24 +285,18 @@ class Recovery:
         cached = self._scans.get(encoded)
         if cached is None:
             items = self.book.decode_scan(encoded, self.legacy)
-            installed = {group: ref for group, ref, _, _ in items}
+            installed = {item[0]: item[1] for item in items}
             if len(installed) != len(items):
                 raise ValueError("duplicate package")
-            refs = tuple(installed.values())
-            pairs = tuple(map(itemgetter(3), items))
+            snapshot = _SavedScan(items)
             if len(self._scans) >= 2048:
                 self._scans.clear()
             if b"," not in encoded:
-                self._scans[encoded] = refs, pairs, installed
+                self._scans[encoded] = snapshot, installed
         else:
-            refs, pairs, installed = cached
-        self._ref_history[did].append(refs)
-        self.domain.history.by_deployment[did].add_scan(day, pairs, 0)
+            snapshot, installed = cached
+        self.domain.history.by_deployment[did].add_scan(day, snapshot, 0)
         self.installed[did] = installed
-        # The plan checker reads the deployment at the instant of the plan.
-        # Keep this lightweight projection current during replay. The live
-        # exposure indices and last_scan_day are finalized after coverage.
-        self.domain.deployments[did]["packages"] = dict(pairs)
         self.domain.day = day
         if did not in self.receipts:
             self.receipts[did] = ScanReceipt(self.domain.deployments[did], self.legacy)
@@ -283,6 +307,7 @@ class Recovery:
         log = self.domain.history.by_deployment[dep["deployment_id"]]
         if log.days:
             dep["last_scan_day"] = log.days[-1]
+            dep["packages"] = package_view(log.packages[-1])
 
     def _revision(self):
         # All three are append-only. Exploitation and criticality change
@@ -415,7 +440,10 @@ class Recovery:
                 if selected:
                     raise ValueError("ineligible deployment")
                 continue
-            if not selected.keys() <= installed.keys() or not forbidden.isdisjoint(installed.values()):
+            # A scan with every known package already contains all targets.
+            # No two entries have the same group, even across aliases.
+            if ((len(installed) < len(self.book.group_ids) and not selected.keys() <= installed.keys())
+                    or not forbidden.isdisjoint(installed.values())):
                 raise ValueError("illegal upgrade")
             if self._links and selected:
                 # Every edge is checked on the *final* releases. A repeated
@@ -441,7 +469,7 @@ class Recovery:
             # With this exact catalog and plan (including all paid slots),
             # an identical installation and fixed local selection that had
             # no extension cannot gain one when capacity only decreases.
-            signature = self._ref_history[did][-1], selection
+            signature = tuple(installed.values()), selection
             spare = slots - used
             if exhausted.get(signature, -1) >= spare:
                 continue
@@ -449,6 +477,10 @@ class Recovery:
                 paid = [(self.book.names[r], self.book.versions[r]) for r in shared]
                 feasibility = Feasibility(domain, paid)
             fixed = {self.book.names[r]: self.book.versions[r] for r in selected.values()}
+            # Project exactly the scan that existed when this plan was
+            # accepted. Other scans need no per-package dictionary on replay.
+            log = domain.history.by_deployment[did]
+            domain.deployments[did]["packages"] = dict(log.packages[-1])
             if feasibility.can_add(did, fixed, spare):
                 raise ValueError("unused capacity")
             if len(exhausted) >= 2048:
@@ -459,7 +491,7 @@ class Recovery:
     def finish(self):
         if self.stage != 3:
             raise ValueError("missing stage boundary")
-        if not self._ref_history:
+        if not self.installed:
             return
         self._coverage()
         domain = self.domain
@@ -467,12 +499,8 @@ class Recovery:
         # Fill the entire scan index with one pass through release references.
         # Individual reads mask out advisories not yet published on that day.
         # Only the last scan needs to populate the live indices.
-        for did, scans in self._ref_history.items():
+        for did in self.installed:
             log = domain.history.by_deployment[did]
-            for i, refs in enumerate(scans):
-                active = 0
-                for ref in refs:
-                    active |= masks[ref]
-                log.masks[i] = active
-            opened = domain.history.opened(log, len(scans), log.masks[-1])
-            domain.restore_scan(did, domain.deployments[did]["packages"], log.days[-1], opened)
+            log.masks = [scan.coverage(masks) for scan in log.packages]
+            opened = domain.history.opened(log, len(log.days), log.masks[-1])
+            domain.restore_scan(did, dict(log.packages[-1]), log.days[-1], opened)

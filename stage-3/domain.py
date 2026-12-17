@@ -220,12 +220,16 @@ def _advisory_view(advisory):
     return {**advisory, "ranges": [interval.copy() for interval in advisory["ranges"]]}
 
 
+def package_view(pairs):
+    return [{"ecosystem": eco, "package": p, "version": v}
+            for (eco, p), v in sorted(pairs)]
+
+
 def _deployment_view(dep):
     return {
         **dep,
         "windows": dep["windows"].copy(),
-        "packages": [{"ecosystem": eco, "package": p, "version": v}
-                     for (eco, p), v in sorted(dep["packages"].items())],
+        "packages": package_view(dep["packages"].items()),
     }
 
 
