@@ -78,7 +78,7 @@ def test(page, api, origin, output):
             return .2126*r + .7152*g + .0722*b;
           }
           const problems=[];
-          for(const node of document.querySelectorAll('button,input,select,th,td,dd,dt,.eco,.state,.note,.error')) {
+          for(const node of document.querySelectorAll('button,input,select,th,td,dd,dt,.eco,.state,.note,.error,.accepted,.history-caption,.hint')) {
             if(!node.clientWidth) continue;
             let bg=node;
             while(bg.parentElement && getComputedStyle(bg).backgroundColor==='rgba(0, 0, 0, 0)')
@@ -117,10 +117,13 @@ def test(page, api, origin, output):
     token.fill("operations")
     token.press("Enter")
 
-    def verify(filter_value="", day=None):
-        stats = get("/summary" if day is None else f"/summary?as_of={day}")
+    def verify(filter_value="", day=None, known=None):
+        dates = "" if day is None else f"as_of={day}"
+        if known is not None:
+            dates += f"&known={known}"
+        stats = get("/summary" if day is None else "/summary?" + dates)
         expected = get("/exposures?limit=50" + ("&ecosystem=" + filter_value if filter_value else "")
-                       + ("" if day is None else f"&as_of={day}"))
+                       + ("&" + dates if dates else ""))
         expect(table).to_be_visible()
         expect(error).to_be_hidden()
         expect(scope).to_have_value(filter_value)
@@ -154,9 +157,12 @@ def test(page, api, origin, output):
         verify(eco)
     scope.select_option("heron")
     verify("heron")
-    post("/advisories/ADV-1410/exploited", "feed", day=35)
+    post("/advisories/ADV-1410/exploited", "feed", day=35, since=7)
+    post("/acceptances", "team", day=35, deployment_id="atlas-eu",
+         advisory_id="ADV-1410", until=42)
     refresh.click()
     verify("heron")
+    expect(table.locator(".accepted")).to_have_text("Risk accepted through day 42")
     # Multiple changes in the same event turn must leave the last choice live.
     scope.evaluate("""el => { for (const v of ['plain', 'crane', 'wren']) {
         el.value=v; el.dispatchEvent(new Event('change')); } }""")
@@ -196,6 +202,28 @@ def test(page, api, origin, output):
     verify("heron", 11)
     expect(page.get_by_role("status")).to_contain_text("Fleet updated")
     day_button.click()
+    knowledge = page.get_by_label("Known by day", exact=True)
+    knowledge.fill("10")
+    knowledge.press("Enter")
+    expect(knowledge).to_be_focused()
+    expect(page.locator("#date-error")).to_contain_text("or later")
+    knowledge.fill("099")
+    knowledge.press("Enter")
+    expect(page.locator("#date-error")).to_contain_text("outside")
+    verify("heron", 11)
+    knowledge.fill("0012")
+    knowledge.press("Enter")
+    verify("heron", 11, 12)
+    expect(page.locator(".history-caption")).to_contain_text("Reports through day 12")
+    expect(table.locator(".accepted")).to_have_count(0)
+    refresh.click()
+    verify("heron", 11, 12)
+    scope.select_option("wren")
+    verify("wren", 11, 12)
+    scope.select_option("heron")
+    verify("heron", 11, 12)
+    day_button.click()
+    expect(knowledge).to_have_value("12")
     for width in (1440, 791, 520, 320):
         page.set_viewport_size({"width": width, "height": 820})
         fit()
@@ -206,6 +234,9 @@ def test(page, api, origin, output):
     day_button.press("Enter")
     page.locator("#latest").click()
     verify("heron")
+    expect(page.locator(".history-caption")).to_be_hidden()
+    # The scan at day 35 removed the accepted pair, so it must not appear.
+    expect(table.locator(".accepted")).to_have_count(0)
     scope.select_option("wren")
     verify("wren")
     token.fill("team")
@@ -294,7 +325,7 @@ def run(output=None):
             context.close()
             browser.close()
             print("Dashboard passed. Token identities, 50-row ordering, filters, refresh, races, "
-                  "day selection, dependency roots, empty fleet, lock, 320–1440px and same origin.")
+                  "historical knowledge, accepted risk, dependency roots, empty fleet, lock, 320–1440px and same origin.")
         finally:
             httpd.shutdown()
             thread.join()

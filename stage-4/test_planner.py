@@ -130,6 +130,59 @@ class PlannerTests(unittest.TestCase):
                     if scores[best] > 0:
                         self.assertIn(best, offers)
 
+    def test_accepted_days_and_amended_deadlines_against_daily_enumeration(self):
+        rng = random.Random(246813)
+        day = 91
+        for trial in range(40):
+            ads, n = [], 16
+            members = [set() for _ in range(n)]
+            for a in range(23):
+                starts = sorted(rng.sample(range(n + 1), 4))
+                spans = list(zip(starts[::2], starts[1::2]))
+                for l, r in spans:
+                    for v in range(l, r):
+                        members[v].add(a)
+                ads.append(dict(_advisory(a, spans, rng.choice((0, 40, 70, 90, 100)),
+                                          rng.randrange(1001), rng.random() < .5),
+                                amended_day=day))
+            cat = _catalog(ads, n, "wren")
+            jobs, covered, opened = [], {}, {}
+            for k in range(24):
+                i = rng.choice([v for v in range(n) if cat.can_close[v]])
+                did = str(k)
+                opened[did] = {str(a): rng.randint(0, day) for a in members[i]}
+                # Some closed pairs are covered too. A destination could
+                # reopen them during the acceptance interval.
+                covered[did] = {str(a): rng.randint(day, day + 8) for a in range(len(ads))
+                                if rng.random() < .4}
+                jobs.append((i, did, rng.randint(1, 7), rng.randint(1, 5)))
+            bids = _Bids(cat, jobs, opened, day, 19, dict.fromkeys(opened, 0), covered)
+            for k, (i, did, gap, criticality) in enumerate(bids.jobs):
+                factor = _factor(criticality, 19, gap)
+
+                def price(v):
+                    loss = 0
+                    count = 0
+                    for a in members[v]:
+                        adv = ads[a]
+                        severity = adv["severity"]
+                        due = opened[did].get(str(a), day) + (
+                            7 if severity >= 90 else 30 if severity >= 70 else 90 if severity else 180)
+                        rate = 10000 if adv["exploited_day"] is not None else 1000 + adv["likelihood"]
+                        until = covered[did].get(str(a), -1)
+                        count += until < day
+                        for d in range(day, day + gap):
+                            if d > until:
+                                loss += severity * rate * (5 if d > due else 1)
+                    return (loss * factor << 10) + count
+
+                before = price(i)
+                gains = {j: before - price(j) for j in range(i + 1, n)}
+                best = max(gains, key=lambda j: (gains[j], j))
+                self.assertEqual((bids.winners[k], bids.savings[k]), (best, gains[best]), trial)
+                self.assertEqual(_profits(cat, i, cat.live & (-2 << i), opened[did], day, gap,
+                                          factor, covered[did]), gains)
+
     def test_pooled_slot_beats_best_single_deployment(self):
         plain, pooled = ("plain", "lib"), ("wren", "lib")
         ads = [_advisory("p", [(None, 1)], 91, name=plain),

@@ -1,7 +1,10 @@
 """Measure post-scan daily loss on deterministic synthetic quarters.
 
 These scenarios use published operations only. Every policy receives the same
-external releases, scans, flags, yanks, freezes, changes and daily capacity.
+external releases, deployments, flags, yanks, freezes, changes and daily capacity.
+In the revision scenarios, acceptance requests and failed upgrades depend on
+the installation. Their draws are fixed before any policy makes a choice.
+Loss for those scenarios is recomputed after the last late reports arrive.
 """
 
 import argparse
@@ -15,7 +18,7 @@ from solver import Feasibility, Network, bits
 
 
 def starting_policy(state, day, slots):
-    """§14 with stage 3's repeat walks and fewest-upgrades fallback."""
+    """§14 with repeat walks, fewest-upgrades fallback and accepted risk."""
     if not slots:
         return []
     network = Network(state)
@@ -26,6 +29,8 @@ def starting_policy(state, day, slots):
             continue
         site = sites[did] = network.site(dep["packages"])
         for aid, opened in state.exposures[did].items():
+            if (did, aid) in getattr(state, "acceptances", ()) and state.accepted_until(did, aid, day) is not None:
+                continue
             a = state.advisories[aid]
             p = a["ecosystem"], a["package"]
             choices = site.lines[p].fixes[aid] & site.domains[p]
@@ -164,8 +169,87 @@ def _requires(mode, p, number):
                        "fixed": _v((eco, name), high, True)}}]
 
 
+class _Reports:
+    """Synthetic corrections and failures, with no access to the plan policy."""
+
+    def __init__(self, seed, days, mode):
+        self.random = random.Random(seed * 65537 + 73)
+        self.pending = defaultdict(list)
+        self.days = days
+        self.mode = mode
+        self.actual = {}
+
+    def deploy(self, did, day, versions):
+        rng = self.random
+        delay = rng.randint(0, 14) if day and self.mode != "failures" else 0
+        self.actual[did] = versions
+        arrives = min(self.days - 1, day + delay)
+        self.pending[arrives].append((day, did, versions))
+
+    def feed(self, state, day):
+        rng = self.random
+        for dated, did, versions in self.pending.pop(day, ()):
+            _scan(state, dated, did, versions)
+        if self.mode == "failures":
+            return
+        current = [aid for aid, a in state.advisories.items() if a["withdrawn_day"] is None]
+        if not current:
+            return
+        for _ in range(rng.randrange(4)):
+            if not current:
+                break
+            aid = rng.choice(current)
+            a = state.advisories[aid]
+            if rng.random() < .18:
+                state.apply("withdrawal", aid, {"day": day}, None)
+                current.remove(aid)
+                continue
+            body = {"day": day, "severity": rng.randrange(101)}
+            if rng.random() < .45:
+                p = a["ecosystem"], a["package"]
+                stop = rng.randint(2, len(state.releases[p]) + 3)
+                body["ranges"] = [{"introduced": None, "fixed": _v(p, stop)}]
+            state.apply("amendments", aid, body, None)
+        # Generate identical candidate pairs even when the two policies
+        # have closed different exposures. Only exposed pairs can succeed.
+        sites = tuple(state.deployments)
+        for _ in range(90 if self.mode == "acceptances" else 15):
+            did, aid = rng.choice(sites), rng.choice(current) if current else None
+            until = day + rng.choice((0, 1, 4, 7, 14, 21))
+            if aid in state.exposures[did]:
+                state.apply("acceptances", None, {"day": day, "deployment_id": did,
+                            "advisory_id": aid, "until": until}, None)
+
+    def apply(self, state, day, slots, policy):
+        rng = self.random
+        # Draw for all sites before scheduling. Never use an upgrade's
+        # position in a particular planner's output to decide failure.
+        failure = .42 if self.mode == "failures" else .14
+        skipped = {did for did in self.actual if rng.random() < failure}
+        _, result = state.apply("plans", None, {"day": day, "slots": slots}, policy)
+        jobs = result["plan"]["upgrades"]
+        _check(state, day, slots, jobs)
+        changed = {}
+        for job in jobs:
+            did = job["deployment_id"]
+            if did in skipped:
+                continue
+            p = job["ecosystem"], job["package"]
+            before = self.actual[did].get(p)
+            if before is None or version_key(before, p[0]) >= version_key(job["version"], p[0]):
+                continue
+            if did not in changed:
+                changed[did] = self.actual[did].copy()
+            changed[did][p] = job["version"]
+        for did, versions in changed.items():
+            self.actual[did] = versions
+            _scan(state, day, did, versions)
+
+
 def _quarter(policy, seed, mode, days):
     rng = random.Random(seed)
+    reports = _Reports(seed, days, mode) if mode in STAGE_FOUR else None
+    profile = "clients" if mode == "revisions" else mode
     ecosystems = ("plain", "wren", "heron", "crane")
     names = [(eco, f"lib{i}") for eco in ecosystems for i in range(4)]
     deps = [{"deployment_id": f"d{i:02}", "team_id": "t",
@@ -174,7 +258,7 @@ def _quarter(policy, seed, mode, days):
             for i in range(48)]
     state = Domain({"teams": [{"team_id": "t", "token": "team"}], "deployments": deps,
                     "feed_token": "f", "scanner_token": "s", "ops_token": "o"})
-    if mode in ("cycles", "clients", "mixed"):
+    if profile in ("cycles", "clients", "mixed"):
         packages = {}
         for dep in deps:
             families = rng.sample(ecosystems, 2)
@@ -194,7 +278,7 @@ def _quarter(policy, seed, mode, days):
                 releases[p] += 1
                 state.apply("releases", None,
                             dict(_record(p, _v(p, releases[p])), day=day,
-                                 requires=_requires(mode, p, releases[p])), None)
+                                 requires=_requires(profile, p, releases[p])), None)
         if day and rng.random() < 0.3:
             p = rng.choice(names)
             v = releases[p] - rng.randrange(3)
@@ -203,10 +287,13 @@ def _quarter(policy, seed, mode, days):
                 yanked.add((p, v))
         for did, installed in packages.items():
             if day == 0 or rng.random() < 0.025:
-                lag = rng.randrange(6) if mode in ("cycles", "clients") else None
-                _scan(state, day, did, {
-                    p: _v(p, max(1, releases[p] - (rng.randrange(6) if lag is None else lag)), True)
-                    for p in installed})
+                lag = rng.randrange(6) if profile in ("cycles", "clients") else None
+                versions = {p: _v(p, max(1, releases[p] - (rng.randrange(6) if lag is None else lag)), True)
+                            for p in installed}
+                if reports:
+                    reports.deploy(did, day, versions)
+                else:
+                    _scan(state, day, did, versions)
         if day and day % 5 == 0:
             state.apply("changes", rng.choice(deps)["deployment_id"],
                         {"day": day, "windows": rng.sample(range(7), rng.randint(1, 7)),
@@ -240,14 +327,29 @@ def _quarter(policy, seed, mode, days):
             if rng.random() < (0.20 if mode == "noisy" else likelihood / 1000):
                 flags[day + rng.randint(0, 21)].append(str(aid))
         for ident in flags.pop(day, ()):
-            state.apply("exploited", ident, {"day": day}, None)
+            original = state.advisories[ident]
+            if original.get("withdrawn_day") is not None:
+                continue
+            body = {"day": day}
+            if reports and mode != "failures":
+                body["since"] = rng.randint(original["published_day"], day)
+            state.apply("exploited", ident, body, None)
         typical = SCENARIOS[mode]
         slots = rng.randint(typical // 2, typical + typical // 2)
-        loss += _apply(state, day, slots, policy)
+        if reports:
+            reports.feed(state, day)
+            reports.apply(state, day, slots, policy)
+        else:
+            loss += _apply(state, day, slots, policy)
+    if reports:
+        assert not reports.pending
+        return sum(state.read("summary", None, ("ops", None), {"as_of": [str(day)]})["risk"]
+                   for day in range(days))
     return loss
 
 
-SCENARIOS = {"clients": 5, "cycles": 9, "mixed": 6, "tight": 2, "bursts": 8,
+STAGE_FOUR = {"revisions": 5, "acceptances": 4, "failures": 6, "late": 3}
+SCENARIOS = {**STAGE_FOUR, "clients": 5, "cycles": 9, "mixed": 6, "tight": 2, "bursts": 8,
              "gaps": 6, "noisy": 5, "roomy": 25, "recent": 8}
 
 

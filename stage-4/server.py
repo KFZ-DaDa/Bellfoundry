@@ -13,15 +13,19 @@ from urllib.parse import parse_qs, unquote
 from domain import Domain, Problem, validate, validate_reset
 from planner import choose
 from replay import PlanReceipt, Recovery, Releases, ScanReceipt
-from storage import Archive, BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1, Journal, encode, encode_page
+from storage import (Archive, BEGIN_STAGE_2, BEGIN_STAGE_3, BEGIN_STAGE_4, BOUNDARIES,
+                     Journal, encode, encode_page)
 
 
 WRITERS = {"releases": ("feed",), "yanks": ("feed",), "advisories": ("feed",),
            "exploited": ("feed",), "scans": ("scanner",), "changes": ("ops",),
-           "tokens": ("ops",), "plans": ("ops",), "freezes": ("ops", "team")}
+           "tokens": ("ops",), "plans": ("ops",), "freezes": ("ops", "team"),
+           "amendments": ("feed",), "withdrawal": ("feed",), "acceptances": ("ops", "team")}
 READERS = {"summary": ("ops",), "advisory": ("ops",),
            "deployment": ("ops", "team"), "exposures": ("ops", "team")}
-WITH_ID = {"deployment", "advisory", "exploited", "scans", "changes"}
+ADVISORY_ACTIONS = {"exploited", "amendments", "withdrawal"}
+WITH_ID = {"deployment", "advisory", "scans", "changes"} | ADVISORY_ACTIONS
+TEAM_WRITES = {"freezes", "acceptances"}
 _DASHBOARD = Path(__file__).with_name("dashboard.html")
 
 
@@ -37,7 +41,7 @@ def route(method, path):
         if len(parts) == 3 and method == "GET" and group in ("advisories", "deployments"):
             return ("advisory" if group == "advisories" else "deployment"), ident
         if len(parts) == 4 and method == "POST":
-            if ((group == "advisories" and parts[3] == "exploited")
+            if ((group == "advisories" and parts[3] in ADVISORY_ACTIONS)
                     or (group == "deployments" and parts[3] in ("scans", "changes"))):
                 return parts[3], ident
     raise Problem(404, "not_found")
@@ -80,9 +84,9 @@ def valid_key(key):
 
 
 def _writer(op, ident):
-    # Freezes have no ID in the path. In the journal their identifier is
-    # the requesting team (None for ops), even for a refused request.
-    if op == "freezes" and ident is not None:
+    # For writes shared between teams and ops the journal stores the
+    # requesting team (None for ops), including on a refused request.
+    if op in TEAM_WRITES and ident is not None:
         return "team", ident
     return WRITERS[op][0], None
 
@@ -109,13 +113,20 @@ class Session:
             self.archive.append(encode(reset))
             self.archive.append(BEGIN_STAGE_2)
             self.archive.append(BEGIN_STAGE_3)
+            self.archive.append(BEGIN_STAGE_4)
             for team in reset["teams"]:
                 self.replies["team", team["team_id"]] = {}
             self.domain = Domain(reset)
 
     def execute(self, op, ident, key, body, *, recovery=None, targets=None):
-        validate(op, body)
+        if op == "amendments":
+            validate(op, body, self.domain.advisories[ident]["ecosystem"])
+        else:
+            validate(op, body)
         legacy = recovery is not None and recovery.legacy
+        if recovery and recovery.stage < 4 and (
+                op in ("amendments", "withdrawal", "acceptances") or "since" in body):
+            raise ValueError("stage 4 request in earlier history")
         if recovery and recovery.stage < 3 and "requires" in body:
             raise ValueError("stage 3 request in earlier history")
         if legacy and (op in ("freezes", "yanks") or "ecosystem" in body
@@ -142,7 +153,10 @@ class Session:
         # Only requests that reached the key check bind a key. Refusals
         # from this point onwards are committed exactly like successes.
         try:
-            if body["day"] < self.domain.day:
+            # Older services refused every backwards scan. Such a refusal
+            # must remain a refusal even if the scan would be legal today.
+            if op == "scans" and (body["day"] < self.domain.known_floor or
+                                  (recovery and recovery.stage < 4 and body["day"] < self.domain.day)):
                 raise Problem(409, "stale_time")
             policy = choose
             if recovery and op == "plans":
@@ -152,11 +166,13 @@ class Session:
             if op == "releases":
                 self.book.add(body)
             if recovery and op == "changes":
-                recovery.complete_change(result["deployment"])
+                recovery.receipts.pop(ident, None)
             if recovery and op == "plans":
                 packed = result["plan"]["upgrades"]
                 receipts[key] = encode((op, ident, key, body)), PlanReceipt(packed, legacy)
                 return None, encode(("plan", None, key, body, targets))
+            if recovery and recovery.stage < 4 and "advisory" in result:
+                del result["advisory"]["amended_day"], result["advisory"]["withdrawn_day"]
             if recovery and recovery.stage < 3 and op == "releases":
                 del result["release"]["requires"]
             if legacy:
@@ -166,7 +182,7 @@ class Session:
             reply = failure(exc)
         if op == "scans" and reply[0] == 200:
             command = self.book.scan(ident, key, body)
-            receipts[key] = command, ScanReceipt(self.domain.deployments[ident])
+            receipts[key] = command, ScanReceipt(self.domain.deployments[ident], body["day"])
         else:
             command = encode((op, ident, key, body))
             if op == "plans" and reply[0] == 201:
@@ -213,7 +229,7 @@ class Session:
                     raise ValueError("bad scan command")
                 scans[key] = record, recovery.scan(ident, raw_day, refs)
                 continue
-            if record in (BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1):
+            if record in BOUNDARIES:
                 recovery.upgrade(record)
                 continue
             event = parse(record)
@@ -233,7 +249,7 @@ class Session:
                 if ident is None:
                     raise ValueError("missing id")
                 session.domain.check_path(op, ident, _writer(op, ident))
-            elif op != "freezes" and ident is not None:
+            elif op not in TEAM_WRITES and ident is not None:
                 raise ValueError("unexpected id")
             _, command = session.execute(op, ident, key, body, recovery=recovery, targets=targets)
             if command != record:
@@ -303,7 +319,7 @@ class Service:
             raise Problem(403, "forbidden")
         if ident is not None:
             domain.check_path(op, ident, caller)
-        if op == "freezes":
+        if op in TEAM_WRITES:
             ident = caller[1]
         if method == "GET":
             if raw:

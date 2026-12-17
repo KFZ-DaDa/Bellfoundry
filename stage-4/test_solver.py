@@ -47,6 +47,7 @@ class Case:
         self.yanks = {(p, i) for p in self.names for i in range(m) if rng.random() < .1}
         self.rules = {}
         self.issues = {}
+        self.accepted = set()
         density = rng.uniform(.05, .6)
         for p in self.names:
             for i in range(m):
@@ -82,6 +83,8 @@ class Case:
                                       "windows": list(range(7)), "criticality": i % 5 + 1}
             state.exposures[did] = {aid: 0 for aid, (p, affected, _) in self.issues.items()
                                     if here.get(p) in affected}
+        state.acceptances = self.accepted
+        state.accepted_until = lambda did, aid, day: 0 if (did, aid) in self.accepted and day == 0 else None
         return state
 
     def legal(self, did, moved):
@@ -104,8 +107,9 @@ class Case:
                 yield moved
 
     def closes(self, did, additional):
-        return any(p in additional and self.here[did][p] in affected and additional[p] not in affected
-                   for p, affected, _ in self.issues.values())
+        return any((did, aid) not in self.accepted and p in additional and
+                   self.here[did][p] in affected and additional[p] not in affected
+                   for aid, (p, affected, _) in self.issues.items())
 
     def complete(self, chosen, slots, options):
         paid = {(p, did if p[0] == "plain" else j)
@@ -125,7 +129,8 @@ class Case:
         for did, row in chosen.items():
             after = self.here[did] | row
             total += state.deployments[did]["criticality"] * sum(
-                w for p, affected, w in self.issues.values() if after.get(p) in affected)
+                w for aid, (p, affected, w) in self.issues.items()
+                if (did, aid) not in self.accepted and after.get(p) in affected)
         return total
 
     def evaluate(self, state, policy, slots, options):
@@ -187,6 +192,28 @@ class SolverTests(unittest.TestCase):
             for slots in (0, 1, 2, 4, 9, 100):
                 with self.subTest(seed=seed, slots=slots):
                     case.evaluate(state, choose, slots, options)
+
+    def test_accepted_risk_uses_local_closures_and_never_removes_support_packages(self):
+        rng = random.Random(712)
+        cases = 0
+        for seed in range(120):
+            size = 3 if seed < 60 else 5
+            case = Case(seed + 2500, n=size, m=3, count=2 if size == 3 else 3)
+            if not case.rules:
+                continue
+            case.accepted = {(did, aid) for did in case.here for aid in case.issues if rng.random() < .5}
+            state = case.state()
+            options = {d: list(case.options(d)) for d in case.here}
+            if size == 3:
+                plans = [dict(zip(options, rows)) for rows in product(*options.values())]
+            for slots in (1, 2, 4, 9):
+                loss = case.evaluate(state, choose, slots, options)
+                if size == 3:
+                    expected = min(case.loss(state, plan) for plan in plans
+                                   if case.complete(plan, slots, options))
+                    self.assertEqual(loss, expected, (seed, slots))
+                cases += 1
+        self.assertGreater(cases, 350)
 
     def test_oldest_compatible_target_shared_by_two_three_package_bundles(self):
         case = Case(1, n=3, m=3, count=2)

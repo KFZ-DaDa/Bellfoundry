@@ -44,6 +44,35 @@ def bits(mask):
         yield bit.bit_length() - 1
 
 
+def advisory_revision(advisories):
+    """A second amendment on one day may change the ranges again."""
+    return tuple((a["advisory_id"], a["severity"], a["exploited_day"],
+                  a.get("amended_day"), a.get("withdrawn_day"),
+                  tuple((r["introduced"], r["fixed"]) for r in a["ranges"]))
+                 for a in advisories)
+
+
+def accepted_pairs(state, day):
+    """Include covered pairs which a destination could expose again."""
+    active = {}
+    for did, aid in getattr(state, "acceptances", ()):
+        until = state.accepted_until(did, aid, day)
+        if until is not None:
+            active.setdefault(did, {})[aid] = until
+    return active
+
+
+def exempt_masks(state, lines, accepted):
+    """Project a deployment's active acceptances into package-local bits."""
+    masks = {}
+    for aid in accepted:
+        a = state.advisories[aid]
+        p = a["ecosystem"], a["package"]
+        if p in lines:
+            masks[p] = masks.get(p, 0) | lines[p].alert_bits.get(aid, 0)
+    return masks
+
+
 class Releases:
     """Index one feed line. Include yanked versions in range comparisons."""
 
@@ -57,13 +86,17 @@ class Releases:
         for key in yanked:
             self.live &= ~(1 << self.index[key])
         self.alerts = []
+        self.alert_bits = {}
         self.fixes = {}
         toggle = [0] * (n + 1)
         for i, a in enumerate(advisories):
+            if a.get("withdrawn_day") is not None:
+                continue
             spans = intervals(keys, a["ranges"], name[0])
             if not spans:
                 continue
             self.alerts.append((i, a, spans))
+            self.alert_bits[a["advisory_id"]] = 1 << i
             fixes = self.live
             for start, end in spans:
                 toggle[start] ^= 1 << i
@@ -88,11 +121,11 @@ class Releases:
     def position(self, version):
         return self.index[version_key(version, self.name[0])]
 
-    def closing(self, i):
-        """All usable destinations closing at least one current exposure."""
-        if not self.can_close[i]:
+    def closing(self, i, exempt=0):
+        """Usable destinations closing at least one unaccepted exposure."""
+        if not self.can_close[i] & ~exempt:
             return 0
-        active = self.masks[i]
+        active = self.masks[i] & ~exempt
         if active not in self._closing:
             targets = 0
             for j, mask in enumerate(self.masks):
@@ -109,14 +142,14 @@ class Network:
     def cached(cls, state, lines=None):
         """Keep one feed revision per use on this domain only.
 
-        Releases (including their requirements), yanks and advisories are
-        append-only. Exploit status does not affect feasibility. The planner
-        also prices advisories, so there the catalog objects identify the
-        complete scoring revision. Scans are always read from the caller.
+        Releases and yanks are append-only. A range revision or withdrawal
+        can change the set of fixes without changing the advisory count.
+        The pricing catalogs already identify the complete feed revision.
+        Scans and acceptances are specific to the request.
         """
         if lines is None:
             name = "_replay_network"
-            revision = (len(state.advisories),
+            revision = (advisory_revision(state.advisories.values()),
                         tuple((p, len(v), len(state.yanked.get(p, ())))
                               for p, v in state.releases.items()))
         else:
@@ -325,12 +358,12 @@ class Installation:
         """Destinations possible without moving any further neighbor."""
         return domains[p] & targets & ~self.current[p] & ~(self._unchanged(domains) >> self.offsets[p])
 
-    def direct_fixes(self, domains):
+    def direct_fixes(self, domains, exempt=None):
         blocked = self._unchanged(domains)
         for p, choices in domains.items():
             allowed = choices & ~self.current[p] & ~(blocked >> self.offsets[p])
             if allowed:
-                targets = self.lines[p].closing(self.here[p]) & allowed
+                targets = self.lines[p].closing(self.here[p], exempt.get(p, 0) if exempt else 0) & allowed
                 if targets:
                     yield p, targets
 
@@ -517,9 +550,9 @@ class Installation:
                 dead[key] = budget
         return None
 
-    def extension(self, fixed, paid, spare):
+    def extension(self, fixed, paid, spare, exempt=None):
         domains = self.remaining(fixed)
-        for p, targets in self.direct_fixes(domains):
+        for p, targets in self.direct_fixes(domains, exempt):
             free = targets & paid.get(p, 0)
             if spare or free:
                 return {p: next(bits(free or targets))}
@@ -528,7 +561,7 @@ class Installation:
         for p in domains:
             choices = domains[p]
             if choices != self.current[p]:
-                targets = self.lines[p].closing(self.here[p])
+                targets = self.lines[p].closing(self.here[p], exempt.get(p, 0) if exempt else 0)
                 if targets & choices:
                     result = self.find(domains, p, targets, paid, spare)
                     if result:
@@ -560,10 +593,11 @@ class Feasibility:
         self._group_limit = -1
         self._ruled_out = set()
 
-    def can_add(self, did, selected, spare):
+    def can_add(self, did, selected, spare, accepted=()):
         site = self.network.site(self.state.deployments[did]["packages"])
         fixed = {p: self.network.lines[p].index[key] for p, key in selected.items()}
-        key = site, tuple(sorted(fixed.items())), spare, self._purchases
+        exempt = exempt_masks(self.state, self.network.lines, accepted)
+        key = site, tuple(sorted(fixed.items())), spare, self._purchases, frozenset(exempt.items())
         if key not in self._results:
             if len(self._results) >= 1024:
                 self._results.clear()
@@ -573,5 +607,5 @@ class Feasibility:
                 self._ruled_out = self.network.ruled_out(sites, self.paid, spare)
                 self._group_limit = spare
             excluded = not fixed and spare <= self._group_limit and site in self._ruled_out
-            self._results[key] = not excluded and site.extension(fixed, self.paid, spare) is not None
+            self._results[key] = not excluded and site.extension(fixed, self.paid, spare, exempt) is not None
         return self._results[key]

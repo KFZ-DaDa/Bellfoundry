@@ -1,4 +1,4 @@
-"""Inherited service contract through the stage 3 HTTP interface.
+"""Inherited service contract through the stage 4 HTTP interface.
 
 Run from this directory with python -B -m unittest -v test_contract.
 The service runs in a private temporary directory. No existing server is used.
@@ -202,7 +202,7 @@ class ApiCase(unittest.TestCase):
         wire = dict(body)
         wire.setdefault("ecosystem", "plain")
         wire["published_day"] = wire.pop("day")
-        wire["exploited_day"] = None
+        wire.update(exploited_day=None, amended_day=None, withdrawn_day=None)
         return self.call("/advisories", "feed", body, status=201, expected={"advisory": wire}, **kwargs)
 
     def report(self, dep, body, **kwargs):
@@ -303,7 +303,7 @@ class ContractTests(ApiCase):
                 late = day > opened + delay
                 rows.append({"deployment_id": "A", "advisory_id": f"a{severity:03}",
                              "ecosystem": "plain", "package": "p", "via": ["p"],
-                             "version": "2.0.0", "opened_day": opened,
+                             "version": "2.0.0", "opened_day": opened, "accepted_until": None,
                              "fix_by": opened + delay, "exploited": severity == 90, "overdue": late})
                 risk += severity * criticality * (10 if severity == 90 else 1) * (5 if late else 1)
             self.call("/exposures", "east", expected={"exposures": rows, "has_more": False})
@@ -338,7 +338,8 @@ class ContractTests(ApiCase):
             limit = query.get("limit", 100)
             rows = [{"deployment_id": dep, "advisory_id": name, "ecosystem": "plain", "package": "p",
                      "version": "0.0.0", "via": ["p"], "opened_day": 1, "fix_by": 8,
-                     "exploited": False, "overdue": False} for dep, name in pairs[:limit]]
+                     "exploited": False, "overdue": False, "accepted_until": None}
+                    for dep, name in pairs[:limit]]
             self.same(response, {"exposures": rows, "has_more": len(pairs) > limit})
 
         page("ops", all_pairs)
@@ -444,7 +445,8 @@ class ContractTests(ApiCase):
             self.call("/deployments/A", "e2", expected={"deployment": dict(
                 RESET["deployments"][0], packages=[dict(first["packages"][0], ecosystem="plain")], last_scan_day=2,
                 criticality=5, windows=[1])})
-            metadata = dict(a, published_day=0, exploited_day=0, ecosystem="plain")
+            metadata = dict(a, published_day=0, exploited_day=0, ecosystem="plain",
+                            amended_day=None, withdrawn_day=None)
             del metadata["day"]
             self.call("/advisories/initial", expected={"advisory": metadata})
             self.call("/plans", "ops", plan, status="stale_time")
@@ -453,7 +455,8 @@ class ContractTests(ApiCase):
             self.call("/exposures", "e2", expected={"exposures": [{
                 "deployment_id": "A", "advisory_id": "initial", "ecosystem": "plain",
                 "package": "p", "version": "1.9.0", "via": ["p"],
-                "opened_day": 0, "fix_by": 7, "exploited": True, "overdue": True}], "has_more": False})
+                "opened_day": 0, "fix_by": 7, "exploited": True,
+                "overdue": True, "accepted_until": None}], "has_more": False})
 
         self.server.restart()
         verify()

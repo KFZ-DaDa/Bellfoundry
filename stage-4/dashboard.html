@@ -95,7 +95,12 @@ h1 { font-size: clamp(56px, 6.1vw, 90px); letter-spacing: -.044em; word-spacing:
 .past .day { background: #f7e6d0; color: #793915 }
 .past .day:hover { background: #f4dcbd }
 .picker { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 15px 0; margin: -5px 0 22px; border-block: 1px solid var(--rule); font-size: 14px }
-.picker label { font-weight: 600; margin-right: 2px }
+.picker label { font-weight: 600; display: flex; align-items: center; gap: 10px }
+.picker label + label { margin-left: 8px }
+.picker .hint, .history-caption { font-size: 14px; color: var(--muted); width: 100%; overflow-wrap: anywhere }
+.history-caption { margin: -12px 0 21px; padding-left: 12px; border-left: 3px solid #cb512f }
+.history-caption strong { color: var(--ink); font-weight: 600 }
+.picker input::placeholder { color: var(--muted); opacity: 1 }
 .picker input { width: 112px; min-width: 65px; padding: 8px 10px; height: 40px; background: #fffefb; border-radius: 7px; border: 1px solid #aba5ad; font: 15px var(--mono) }
 .picker .button { height: 40px; padding-inline: 16px; font-size: 14px; background: var(--ink); border-radius: 7px }
 .picker .button:hover { background: #443959 }
@@ -144,6 +149,7 @@ tbody tr:hover { background: #f0ede8 }
 .via summary:hover { text-decoration: underline }
 .via div { font: 13px/1.6 var(--mono); margin-top: 4px }
 .state { display: inline-flex; align-items: center; font: 600 14px/1.5 "Segoe UI", Arial, sans-serif; gap: 8px; color: #584486 }
+.accepted { display: block; margin-top: 4px; color: #544379; font: 500 13px/1.45 "Segoe UI", Arial, sans-serif }
 .state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor }
 .overdue { color: #90510d }
 .overdue::before { transform: rotate(45deg); border-radius: 1px }
@@ -178,6 +184,9 @@ tbody tr:hover { background: #f0ede8 }
   .title h1 { font-size: 40px }
   .fleet-heading { margin: 28px 0 20px; align-items: flex-end }
   .day { font-size: 13px; padding: 5px 8px }
+  .picker label { flex-direction: column; align-items: flex-start; gap: 6px }
+  .picker label + label { margin-left: 0 }
+  .picker { align-items: flex-end }
   .summary { grid-template-columns: 1fr 1fr; padding: 18px 0; gap: 20px 0 }
   .metric:nth-child(odd) { border: none }
   .metric dd { font-size: 33px; margin-top: 7px }
@@ -204,8 +213,9 @@ tbody tr:hover { background: #f0ede8 }
   .field input { font-size: 16px }
   .button { height: 47px }
   .fleet-heading { gap: 10px }
-  .picker { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; padding: 12px 0 14px }
-  .picker label, .picker .error { grid-column: 1/-1 }
+  .picker { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 12px 0 14px }
+  .picker .hint, .picker .error { grid-column: 1/-1; font-size: 13px }
+  .picker .action { justify-content: center }
   .picker input { width: 100%; font-size: 16px }
   .picker .button, .picker .action { padding-inline: 10px }
   .title { max-width: calc(100% - 100px) }
@@ -337,12 +347,18 @@ tbody tr:hover { background: #f0ede8 }
         </button>
       </div>
       <form class="picker" id="picker" hidden autocomplete="off">
-        <label for="as-of">End of day</label>
-        <input id="as-of" type="text" inputmode="numeric" spellcheck="false" aria-describedby="date-error">
+        <label for="as-of">End of day
+          <input id="as-of" type="text" inputmode="numeric" spellcheck="false" aria-describedby="date-error">
+        </label>
+        <label for="known">Known by day
+          <input id="known" type="text" inputmode="numeric" spellcheck="false" placeholder="Now" aria-describedby="knowledge-hint date-error">
+        </label>
         <button class="button" type="submit">View day</button>
         <button class="action" type="button" id="latest">Latest</button>
+        <p class="hint" id="knowledge-hint">Leave “Known by day” blank to include all later reports.</p>
         <p class="error" id="date-error" role="alert" hidden></p>
       </form>
+      <p class="history-caption" hidden><strong>Historical view</strong> · <span></span></p>
       <dl class="summary">
         <div class="metric risk">
           <dt><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-10 4 18 3-11 2 3h3"/></svg>Fleet risk</dt>
@@ -388,7 +404,8 @@ const token = $("#token"), access = $(".access"), fleet = $("#fleet"), scope = $
 const error = $("#error"), rows = $("#rows"), statusLine = $("#status"), closeButton = $("#close");
 const reveal = $(".reveal"), openLabel = $("#open span");
 const dayButton = $(".day"), picker = $("#picker"), dateField = $("#as-of"), dateError = $("#date-error");
-let selectedDay = null;
+const knownField = $("#known"), caption = $(".history-caption");
+let selectedDay = null, selectedKnown = null;
 const summary = [...document.querySelectorAll("[data-testid^='summary-']")];
 const columns = [...document.querySelectorAll("th")].map(th => th.textContent);
 let request = null;
@@ -426,14 +443,16 @@ function showToken(show) {
   reveal.setAttribute("aria-pressed", String(show));
   reveal.setAttribute("aria-label", show ? "Hide token" : "Show token");
 }
-function dateMessage(message = "") {
+function dateMessage(message = "", field = dateField) {
   dateError.hidden = !message;
   dateError.textContent = message;
-  dateField.setAttribute("aria-invalid", String(Boolean(message)));
+  for (const input of [dateField, knownField]) {
+    input.setAttribute("aria-invalid", String(Boolean(message) && input === field));
+  }
   if (message) {
     picker.hidden = false;
     dayButton.setAttribute("aria-expanded", "true");
-    dateField.focus();
+    field.focus();
   }
 }
 function showPicker(visible) {
@@ -442,6 +461,7 @@ function showPicker(visible) {
   dateMessage();
   if (visible) {
     dateField.value = $('[data-testid="summary-day"]').textContent;
+    knownField.value = selectedKnown ?? "";
     dateField.select();
     dateField.focus();
   }
@@ -454,8 +474,10 @@ function clearFleet() {
   fleet.hidden = true;
   closeButton.hidden = true;
   rows.replaceChildren();
-  selectedDay = null;
-  dateField.value = "";
+  selectedDay = selectedKnown = null;
+  dateField.value = knownField.value = "";
+  caption.hidden = true;
+  caption.querySelector("span").textContent = "";
   showPicker(false);
   fleet.classList.remove("past");
   $(".day-label").textContent = "Day";
@@ -516,11 +538,23 @@ function rowFor(item) {
   const label = document.createElement("span");
   label.className = "state " + state;
   label.textContent = state;
-  cell("", "state").append(label);
+  label.dataset.testid = prefix + "-state";
+  const status = cell("");
+  status.append(label);
+  if (item.accepted_until != null) {
+    const note = document.createElement("span");
+    note.className = "accepted";
+    note.textContent = "Risk accepted through day " + item.accepted_until;
+    status.append(note);
+  }
   return tr;
 }
-function render(stats, page, day) {
+function render(stats, page, day, known) {
   selectedDay = day;
+  selectedKnown = known;
+  caption.hidden = day === null;
+  caption.querySelector("span").textContent = day === null ? "" :
+    known === null ? "Includes all later reports" : "Reports through day " + known;
   fleet.classList.toggle("past", day !== null);
   $(".day-label").textContent = day === null ? "Day" : "As of day";
   dateMessage();
@@ -542,9 +576,10 @@ function render(stats, page, day) {
   }
   openLabel.textContent = "Open fleet";
   fleet.hidden = closeButton.hidden = false;
-  statusLine.textContent = "Fleet updated. " + $("#count").textContent;
+  statusLine.textContent = "Fleet updated. " + $("#count").textContent +
+    (day === null ? "" : ". Day " + day + ". " + caption.textContent);
 }
-async function readFleet(day = selectedDay) {
+async function readFleet(day = selectedDay, known = selectedKnown) {
   request?.abort();
   const value = multiline ?? token.value;
   const denied = "Enter a valid operations token to open the fleet.";
@@ -579,13 +614,16 @@ async function readFleet(day = selectedDay) {
   if (fleet.hidden) openLabel.textContent = "Opening…";
   statusLine.textContent = "Reading fleet…";
   try {
-    const stats = await get(day === null ? "/summary" : "/summary?as_of=" + day);
-    const params = new URLSearchParams({ limit: "50" });
+    const dates = new URLSearchParams();
+    if (day !== null) dates.set("as_of", day);
+    if (known !== null) dates.set("known", known);
+    const stats = await get(day === null ? "/summary" : "/summary?" + dates);
+    const params = new URLSearchParams(dates);
+    params.set("limit", "50");
     if (scope.value) params.set("ecosystem", scope.value);
-    if (day !== null) params.set("as_of", day);
     const page = await get("/exposures?" + params);
     if (request === controller) {
-      render(stats, page, day);
+      render(stats, page, day, known);
       if (picker.contains(document.activeElement)) {
         showPicker(false);
         dayButton.focus();
@@ -594,7 +632,11 @@ async function readFleet(day = selectedDay) {
   } catch (e) {
     if (request === controller) {
       if (e.message === "day") {
-        dateMessage("That day is outside the available history. Choose another day or select Latest.");
+        if (known === null) {
+          dateMessage("That day is outside the available history. Choose another day or select Latest.");
+        } else {
+          dateMessage("That combination is outside the available history. Check both days or select Latest.", knownField);
+        }
         statusLine.textContent = "";
       } else reject(e.message === "denied" ? denied : "Unable to read the fleet. Check the token and try again.");
     }
@@ -619,9 +661,17 @@ picker.addEventListener("submit", e => {
   e.preventDefault();
   const value = dateField.value.trim();
   if (!/^[0-9]+$/.test(value)) return dateMessage("Enter a whole day number, starting at 0.");
-  readFleet(value.replace(/^0+(?=[0-9])/, ""));
+  const day = value.replace(/^0+(?=[0-9])/, "");
+  const known = knownField.value.trim().replace(/^0+(?=[0-9])/, "");
+  if (known && !/^[0-9]+$/.test(known)) {
+    return dateMessage("Enter a whole day number or leave the field blank.", knownField);
+  }
+  if (known && (known.length < day.length || (known.length === day.length && known < day))) {
+    return dateMessage("Known by day must be the same as the selected day or later.", knownField);
+  }
+  readFleet(day, known || null);
 });
-$("#latest").addEventListener("click", () => readFleet(null));
+$("#latest").addEventListener("click", () => readFleet(null, null));
 reveal.addEventListener("click", () => showToken(!token.classList.contains("visible")));
 function edited() {
   const active = !fleet.hidden;

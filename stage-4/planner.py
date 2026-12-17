@@ -11,7 +11,8 @@ from itertools import product
 from struct import pack, unpack
 
 from domain import fix_by
-from solver import Network, Releases, bits, intervals as _intervals
+from solver import (Network, Releases, accepted_pairs, advisory_revision, bits,
+                    exempt_masks, intervals as _intervals)
 
 
 class _Catalog(Releases):
@@ -22,6 +23,7 @@ class _Catalog(Releases):
         n = len(self.keys)
         change = [0] * (n + 1)
         self.terms = []
+        self.amended = any(a.get("amended_day") is not None for a in advisories)
         weights = {}
         for i, a, spans in self.alerts:
             severity = a["severity"]
@@ -141,10 +143,21 @@ def _unpack(packed, n):
     return unpack(f"<{n}Q", raw)
 
 
+def _correction(start, life, weight, until, day, gap, scaled):
+    """Adjustment to gap days at base weight and one open-exposure tie point.
+
+    The accepted prefix contributes zero even if it overlaps days that
+    would have been overdue. An upgrade cannot reset a retained deadline.
+    """
+    covered = 0 if until is None else min(gap, until - day + 1)
+    late = 0 if start is None else min(gap - covered, max(0, day + gap - 1 - start - life))
+    return (4 * late - covered) * weight * scaled - bool(covered)
+
+
 class _Bids:
     """Simultaneously price a destination for all installations of a package."""
 
-    def __init__(self, catalog, jobs, exposures, day, urgency, scans=None):
+    def __init__(self, catalog, jobs, exposures, day, urgency, scans=None, accepted=None):
         self.catalog = catalog
         self.jobs = sorted(jobs)  # ascending current version, then deployment
         self.n = len(jobs)
@@ -152,7 +165,9 @@ class _Bids:
         self.guard = self.ones << (_BITS - 1)
         self.taken = 0
         self._choices = []
-        self._price(exposures, day, urgency, scans)
+        # With amendments the last scan is no longer an upper bound on
+        # when today's exposure opened. Use the actual opening for pricing.
+        self._price(exposures, day, urgency, None if catalog.amended else scans, accepted)
 
     def _positive(self, a, b):
         """Per installation, max(a - b, 0), with no borrow between lanes."""
@@ -195,7 +210,7 @@ class _Bids:
             self._choices.append((target, 0, (1 << (_BITS * self.n)) - 1))
         return True
 
-    def _price(self, exposures, day, urgency, scans):
+    def _price(self, exposures, day, urgency, scans, accepted):
         cat = self.catalog
         sources = [job[0] for job in self.jobs]
         # Interpolate between rate of loss and loss to the next window.
@@ -203,7 +218,12 @@ class _Bids:
         factors = [_factor(criticality, urgency, gap)
                    for _, _, gap, criticality in self.jobs]
         scales = [(factor * job[2]) << _SHIFT for factor, job in zip(factors, self.jobs)]
-        if self._clean_target(day, scans, scales):
+        covered = set()
+        if accepted:
+            for _, did, _, _ in self.jobs:
+                if did in accepted:
+                    covered.update(cat.alert_bits.keys() & accepted[did].keys())
+        if not covered and self._clean_target(day, scans, scales):
             return
         rate = _pack(scales)
         current = _pack([cat.cost[i] * scale + cat.masks[i].bit_count()
@@ -218,6 +238,25 @@ class _Bids:
         deadlines = {}
         prefix = None
         for aid, life, weight, published, spans in cat.terms:
+            if aid in covered:
+                # An acceptance applies to this pair, even if a destination
+                # reopens it. A signed correction can be negative. Pack with
+                # a uniform bias and remove it before summing the sweep.
+                bias = 1 << (_BITS - 2)
+                delta, source_delta = [], []
+                for k, row, gap, factor, _ in rows:
+                    did = self.jobs[k][1]
+                    until = accepted.get(did, {}).get(aid)
+                    start = row.get(aid)
+                    value = _correction(start, life, weight, until, day, gap, factor)
+                    delta.append(bias + value)
+                    source_delta.append(bias + value if start is not None else bias)
+                current += _pack(source_delta) - self.ones * bias
+                extra = _pack(delta) - self.ones * bias
+                for lo, hi in spans:
+                    changes[lo] += extra
+                    changes[hi] -= extra
+                continue
             if not weight or day + 6 <= published + life:
                 continue
             # An affected installation was already open by the later
@@ -265,7 +304,9 @@ class _Bids:
         # finally the newest release when both projected costs are equal.
         best = self.guard - self.ones
         winners = extra = cursor = 0
-        for j in cat.competitive:
+        # The global dominance proof assumes all weights apply. An
+        # acceptance can make an otherwise costly destination preferable.
+        for j in (cat.targets if covered else cat.competitive):
             while cursor <= j:
                 extra += changes[cursor]
                 cursor += 1
@@ -313,10 +354,10 @@ def _eligible(domain, day, likelihood=1, windows=True):
     coupled = bool(getattr(domain, "requirements", None))
     adv = defaultdict(list)
     for a in domain.advisories.values():
-        adv[a["ecosystem"], a["package"]].append(a)
-    # Catalogs live only with this domain. Releases, yanks, advisories and
-    # exploit flags are append-only, so their counts identify a revision
-    # for a given package. Scans and deadlines are always priced afresh.
+        if a.get("withdrawn_day") is None:
+            adv[a["ecosystem"], a["package"]].append(a)
+    # Snapshot mutable advisory fields, including repeated same-day edits.
+    # Scans, acceptances and deadlines are priced afresh on each plan.
     cache = vars(domain).setdefault("_planning_catalogs", {})
     catalogs, jobs = {}, defaultdict(list)
     other = []
@@ -331,8 +372,7 @@ def _eligible(domain, day, likelihood=1, windows=True):
             cat = catalogs.get(name)
             if cat is None:
                 yanked, alerts = domain.yanked.get(name, ()), adv[name]
-                revision = (len(releases), len(yanked), len(alerts),
-                            sum(a["exploited_day"] is not None for a in alerts), likelihood)
+                revision = (len(releases), len(yanked), advisory_revision(alerts), likelihood)
                 previous = cache.get(name)
                 if previous is None or previous[0] != revision:
                     cat = _Catalog(name, releases, yanked, alerts, likelihood)
@@ -486,36 +526,31 @@ def _prefer_mature(domain, catalogs, selected):
                 selected[pair] = choices[bisect_left(choices, floor)]
 
 
-def _profits(cat, source, targets, opened, day, gap, factor):
+def _profits(cat, source, targets, opened, day, gap, factor, accepted=None):
     """Scalar form of _Bids for a sparse set of constrained destinations."""
-    costs = cat.cost
+    scale = factor << _SHIFT
     changes = None
-    if cat.masks[source]:
+    if cat.masks[source] or accepted:
         for aid, life, weight, published, spans in cat.terms:
-            if day + gap - 1 <= published + life:
+            until = accepted.get(aid) if accepted else None
+            if until is None and day + gap - 1 <= published + life:
                 continue
-            start = opened.get(aid)
-            if start is None:
-                continue
-            late = min(gap, day + gap - 1 - start - life)
-            if late > 0:
+            extra = _correction(opened.get(aid), life, weight, until, day, gap, scale)
+            if extra:
                 if changes is None:
-                    changes = [0] * (len(costs) + 1)
-                extra = 4 * weight * late
+                    changes = [0] * (len(cat.cost) + 1)
                 for a, b in spans:
                     changes[a] += extra
                     changes[b] -= extra
-    if changes is not None:
-        total = 0
-        costs = []
-        for i, cost in enumerate(cat.cost):
-            total += changes[i]
-            costs.append(cost * gap + total)
-    else:
-        factor *= gap
-    factor <<= _SHIFT
-    current = costs[source] * factor + cat.masks[source].bit_count()
-    return {j: current - costs[j] * factor - cat.masks[j].bit_count() for j in bits(targets)}
+    scale *= gap
+    if changes is None:
+        current = cat.cost[source] * scale + cat.masks[source].bit_count()
+        return {j: current - cat.cost[j] * scale - cat.masks[j].bit_count() for j in bits(targets)}
+    total = 0
+    for i, cost in enumerate(cat.cost):
+        total += changes[i]
+        changes[i] = cost * scale + total + cat.masks[i].bit_count()
+    return {j: changes[source] - changes[j] for j in bits(targets)}
 
 
 def _components(names, links):
@@ -665,8 +700,8 @@ def _knapsack(tables, slots):
     return selected
 
 
-def _choices(site, part, masks, opened, day, gap, factor, slots, budget):
-    gains = {p: _profits(site.lines[p], site.here[p], masks[p], opened, day, gap, factor)
+def _choices(site, part, masks, opened, day, gap, factor, slots, budget, accepted):
+    gains = {p: _profits(site.lines[p], site.here[p], masks[p], opened, day, gap, factor, accepted)
              for p in part}
     if len(part) == 1:
         p = part[0]
@@ -686,7 +721,7 @@ def _choices(site, part, masks, opened, day, gap, factor, slots, budget):
         yield from site.bundles(domains, gains, slots, budget)
 
 
-def _schedules(network, sites, work, day, exposures, urgency, slots):
+def _schedules(network, sites, work, day, exposures, urgency, slots, accepted):
     reps = {p: network.representatives(p) for p in network.lines}
 
     groups = {p: part[0] for part in _components(network.lines, network.links) for p in part}
@@ -706,7 +741,7 @@ def _schedules(network, sites, work, day, exposures, urgency, slots):
         plain = part[0][0] == "plain"
         row = {}
         for score, moves in _choices(sites[did], part, masks, exposures[did], day, gap,
-                                     factor, slots, budget):
+                                     factor, slots, budget, accepted.get(did)):
             if plain:
                 _record(row, len(moves), score, (None, (did,), moves))
             else:
@@ -839,7 +874,7 @@ def _bulk(network, sites, work, bids, urgency, slots):
     return _knapsack(tables, slots)
 
 
-def _joint(domain, day, slots, catalogs, jobs, urgency, bids):
+def _joint(domain, day, slots, catalogs, jobs, urgency, bids, accepted, exempt):
     network = Network.cached(domain, catalogs)
     work = {}
     for p, entries in jobs.items():
@@ -851,7 +886,7 @@ def _joint(domain, day, slots, catalogs, jobs, urgency, bids):
     if volume > 9_000 or sum(len(site.here) for site in sites.values()) > 1_000:
         schedules = _bulk(network, sites, work, bids, urgency, slots)
     else:
-        schedules = _schedules(network, sites, work, day, domain.exposures, urgency, slots)
+        schedules = _schedules(network, sites, work, day, domain.exposures, urgency, slots, accepted)
     selected, paid, used = defaultdict(dict), defaultdict(int), set()
 
     def accept(did, moves):
@@ -884,7 +919,7 @@ def _joint(domain, day, slots, catalogs, jobs, urgency, bids):
         if (did not in selected and (site, ()) in impossible) or work[did][0] <= selected[did].keys():
             continue
         blocked = 0
-        for p, choices in site.direct_fixes(site.remaining(selected[did])):
+        for p, choices in site.direct_fixes(site.remaining(selected[did]), exempt.get(did)):
             choices &= ~(blocked >> site.offsets[p])
             cat = catalogs[p]
             current = cat.masks[site.here[p]]
@@ -899,10 +934,13 @@ def _joint(domain, day, slots, catalogs, jobs, urgency, bids):
                 break
     for did, site in sites.items():
         while len(used) < slots and not work[did][0] <= selected[did].keys():
+            ignored = exempt.get(did)
             problem = site, tuple(sorted(selected[did].items()))
+            if ignored:
+                problem += (frozenset(ignored.items()),)
             if problem in impossible:
                 break
-            extra = site.extension(selected[did], paid, slots - len(used))
+            extra = site.extension(selected[did], paid, slots - len(used), ignored)
             if not extra:
                 impossible.add(problem)
                 break
@@ -937,7 +975,7 @@ def _compatible(domain, catalogs, selected):
     return True
 
 
-def _small(domain, catalogs, day, slots, urgency, windows):
+def _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt):
     """Optimize the projected loss exactly when the whole product fits.
 
     Visit upgrades before 'stay'. All strict extensions of a plan are then
@@ -968,14 +1006,15 @@ def _small(domain, catalogs, day, slots, urgency, windows):
         gap = _gap(domain, did, dep, day, windows)
         factor = _factor(dep["criticality"], urgency, gap)
         cat = catalogs[p]
-        gains = _profits(cat, i, allowed, domain.exposures[did], day, gap, factor)
+        gains = _profits(cat, i, allowed, domain.exposures[did], day, gap, factor, accepted.get(did))
+        active = cat.masks[i] & ~exempt.get(did, {}).get(p, 0)
         row = []
         for j in reversed(gains):
             slot = _slot(did, p, j)
             charge = payments.setdefault(slot, 1 << len(payments))
             token = 1 << ordinal
             ordinal += 1
-            closes = token if cat.masks[i] & ~cat.masks[j] else 0
+            closes = token if active & ~cat.masks[j] else 0
             row.append((token, charge, closes, (did, p), j, gains[j]))
         row.append(None)
         choices.append(row)
@@ -1013,12 +1052,23 @@ def _plan(domain, day, slots, *, likelihood=1, windows=True, prevent=False, matu
     if not slots:
         return []
     catalogs, jobs, other = _eligible(domain, day, likelihood, windows)
+    accepted = accepted_pairs(domain, day)
+    exempt = {did: exempt_masks(domain, catalogs, pairs) for did, pairs in accepted.items()}
+    if exempt:
+        # Accepted risks never force a slot. Their packages still belong
+        # to the dependency graph and can move in support of another fix.
+        for p in list(jobs):
+            closable = catalogs[p].can_close
+            jobs[p] = [job for job in jobs[p]
+                       if closable[job[0]] & ~exempt.get(job[1], {}).get(p, 0)]
+            if not jobs[p]:
+                del jobs[p]
     # Count distinct packages for pooled work when estimating contention.
     demand = sum(len(work) if name[0] == "plain" else 1 for name, work in jobs.items())
     urgency = 32 * slots // max(slots, demand) if windows else 0
     coupled = bool(getattr(domain, "requirements", None))
     if coupled and jobs:
-        selected = _small(domain, catalogs, day, slots, urgency, windows)
+        selected = _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt)
         if selected is not None:
             return _records(selected, catalogs)
     groups = {}
@@ -1030,7 +1080,7 @@ def _plan(domain, day, slots, *, likelihood=1, windows=True, prevent=False, matu
                     for p, work in jobs.items() for _, d, _, _ in work}
     else:
         scans = {did: dep.get("last_scan_day", day) for did, dep in domain.deployments.items()}
-        groups = {name: _Bids(catalogs[name], work, domain.exposures, day, urgency, scans)
+        groups = {name: _Bids(catalogs[name], work, domain.exposures, day, urgency, scans, accepted)
                   for name, work in jobs.items()}
         selected, used = _allocate(groups, slots)
         if len(used) < slots:
@@ -1040,7 +1090,7 @@ def _plan(domain, day, slots, *, likelihood=1, windows=True, prevent=False, matu
     # If the solution of the relaxed problem happens to be legal, any
     # extension here would also have been an extension in that problem.
     if coupled and not _compatible(domain, catalogs, selected):
-        selected = _joint(domain, day, slots, catalogs, jobs, urgency, groups)
+        selected = _joint(domain, day, slots, catalogs, jobs, urgency, groups, accepted, exempt)
     return _records(selected, catalogs)
 
 

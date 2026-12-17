@@ -32,7 +32,7 @@ def encode_page(page):
     output = [b'{"exposures":[']
     shared = {}
     boolean = ("false", "true")
-    start = '{"advisory_id":'
+    start = '{"accepted_until":'
     for key, row in zip(keys, rows):
         if key not in shared:
             did, ecosystem, package = key
@@ -42,13 +42,15 @@ def encode_page(page):
                     + ',"via":' + _canonical.encode(row["via"]) + '}')
             shared[key] = prefix, tail.encode()
         prefix, tail = shared[key]
-        output.append((start + quote_json(row["advisory_id"]) + prefix
+        until = row["accepted_until"]
+        output.append((start + ("null" if until is None else str(until))
+                       + ',"advisory_id":' + quote_json(row["advisory_id"]) + prefix
                        + ',"exploited":' + boolean[row["exploited"]]
                        + ',"fix_by":' + str(row["fix_by"])
                        + ',"opened_day":' + str(row["opened_day"])
                        + ',"overdue":' + boolean[row["overdue"]]).encode())
         output.append(tail)
-        start = ',{"advisory_id":'
+        start = ',{"accepted_until":'
     output.append(('],"has_more":' + boolean[page["has_more"]] + '}').encode())
     return b"".join(output)
 
@@ -89,12 +91,22 @@ class Journal:
 
 _LEGACY = "exposure/1"
 _PREVIOUS = "exposure/2"
-_FORMAT = "exposure/3"
+_STAGE_3 = "exposure/3"
+_FORMAT = "exposure/4"
 # Boundaries inside the checksummed stream preserve old response shapes.
 # A direct stage 1 import has no stage 2 history cutoff.
 BEGIN_STAGE_2 = b"!2"
 BEGIN_STAGE_3 = b"!3"
 FROM_STAGE_1 = b"!13"
+BEGIN_STAGE_4 = b"!4"
+DIRECT_STAGE_1 = b"!14"
+DIRECT_STAGE_2 = b"!24"
+BOUNDARIES = (BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1, BEGIN_STAGE_4,
+              DIRECT_STAGE_1, DIRECT_STAGE_2)
+# Only a stage 3 export imposes a knowledge and backfill cutoff. Direct
+# migrations retain the rules of the source service, including stage 2's
+# lower bound for as_of. The marker survives a subsequent stage 4 transfer.
+_UPGRADES = {_LEGACY: DIRECT_STAGE_1, _PREVIOUS: DIRECT_STAGE_2, _STAGE_3: BEGIN_STAGE_4}
 _BLOCK = 256 * 1024
 
 
@@ -149,7 +161,7 @@ class Archive:
                 archive._blocks.pop()
                 archive._tail.extend(tail)
         if archive.records and doc["format"] != _FORMAT:
-            archive.append(FROM_STAGE_1 if doc["format"] == _LEGACY else BEGIN_STAGE_3)
+            archive.append(_UPGRADES[doc["format"]])
         return archive
 
     @classmethod
@@ -157,7 +169,8 @@ class Archive:
         # The checksum detects corruption. The service also validates every
         # record and reconstructs a fresh domain before swapping live state.
         if (type(doc) is not dict or doc.keys() != {"format", "blocks", "sha256"}
-                or doc["format"] not in (_LEGACY, _PREVIOUS, _FORMAT) or type(doc["blocks"]) is not list):
+                or doc["format"] not in (_LEGACY, _PREVIOUS, _STAGE_3, _FORMAT)
+                or type(doc["blocks"]) is not list):
             raise ValueError("invalid archive")
         blocks = doc["blocks"]
         if any(type(s) is not str or len(s) > 2 * _BLOCK for s in blocks):

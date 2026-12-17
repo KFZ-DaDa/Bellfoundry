@@ -101,7 +101,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(receipt[0], 200)
         self.assertEqual(self.post("/tokens", {"day": 2, "role": "scanner", "token": "s2"},
                                    "o", "k")[0], 200)
-        self.assertEqual(self.post(path, {"day": 3, "packages": []}, "s2", "y")[0], 200)
+        self.assertEqual(self.post(path, {"day": 15, "packages": []}, "s2", "y")[0], 200)
         self.error(self.post(path, data, "s2", "st"), 409, "stale_time")
         before = self.export()
         self.post("/_test/reset", RESET)
