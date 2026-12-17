@@ -30,6 +30,10 @@ def packages(**versions):
     return [{"package": name, "version": version} for name, version in versions.items()]
 
 
+def plain(**versions):
+    return [dict(item, ecosystem="plain") for item in packages(**versions)]
+
+
 class Checks(unittest.TestCase):
     @contextmanager
     def refused(self, status=422, code="validation_failed"):
@@ -68,6 +72,8 @@ class Validation(Checks):
     def test_all_bodies(self):
         for op, payload in [
             ("releases", {"package": "a" * 64, "version": "999999999.0.1"}),
+            ("yanks", {"ecosystem": "heron", "package": "a", "version": "1.post0"}),
+            ("freezes", {"deployment_id": "d", "from": 10**50, "until": 10**51}),
             ("advisories", dict(advisory(":" * 64, "0-", 100), likelihood=1000)),
             ("exploited", {}), ("changes", {"windows": list(range(7))}),
             ("changes", {"criticality": 5}), ("changes", {"windows": [1], "criticality": 1}),
@@ -83,6 +89,9 @@ class Validation(Checks):
 
     def test_bad_fields(self):
         for op, payloads in {
+            "freezes": [{"deployment_id": did, "from": start, "until": stop}
+                        for did, start, stop in [("bad/id", 0, 1), (1, 0, 1), ("d", 2, 1),
+                                                ("d", -1, 1), ("d", 0, False), ("d", True, 1)]],
             "changes": [{}, {"criticality": 0}, {"criticality": 6}, {"criticality": 1.0},
                         *({"windows": v} for v in ([], [0, 0], [False], [[]], [7], [-1], "1"))],
             "tokens": [{"role": "ops", "token": "x"}, {"team_id": "t", "role": "feed", "token": "x"},
@@ -122,6 +131,58 @@ class Validation(Checks):
         self.assertEqual([affected(v, adv) for v in ("0.0.0", "1.9.0", "1.9.1", "1.10.0")],
                          [True, False, False, True])
 
+    def test_order_and_aliases(self):
+        for eco, ordered in {
+            "wren": ["1.0.0--", "1.0.0-A", "1.0.0-a", "1.0.0-a.b", "1.0.0-a.0",
+                     "1.0.0-b", "1.0.0-0", "1.0.0-2", "1.0.0-10", "1.0.0", "1.0.1-a"],
+            "heron": ["0.dev0", "0a0", "0b0", "0rc0", "0rc1", "0.0", "0.post0",
+                      "0.0.0.0.1", "0.0.1", "1.2", "1.10", "1!0.dev0", "10!0"],
+            "crane": ["0", "1~~", "1~", "1~A", "1", "1-1", "1-2", "1-10", "1-a",
+                      "1A", "1a~", "1a", "1a0b", "1a2", "1a10", "1aa", "1z", "1.",
+                      "1.2", "1.10", "1+", "2", "1:0"],
+        }.items():
+            keys = [version_key(v, eco) for v in ordered]
+            self.assertEqual(sorted(set(keys)), keys, eco)
+        for eco, texts in [
+            ("wren", ["1.2.3-rc.1", "1.2.3-rc.1+000123456789", "1.2.3-rc.1+x.yy"]),
+            ("heron", ["1.2a0", "0!1.2.0a0", "1.2.0.0.0a0"]),
+            ("crane", ["1a", "01a0-00", "0:00001a00-0"]),
+            ("crane", ["1.02-~a", "001.2-~a0", "1.2-~a000"]),
+        ]:
+            self.assertEqual(len({version_key(v, eco) for v in texts}), 1)
+            with self.refused():
+                validate("advisories", dict(advisory(ranges=[texts[:2]]), day=0, ecosystem=eco))
+
+    def test_ecosystem_and_version_grammar(self):
+        for eco, invalid in {
+            "wren": ["1.0", "01.0.0", "1.0.0-01", "1.0.0-0123456789", "1.0.0-1000000000",
+                     "1.0.0+", "1.0.0-.x", "1.0.0-rc..x", "1.0.0+ü", "1.0.0+" + "a" * 59],
+            "heron": ["0!", "01!2", "1.0.0.0.0.0", "1.01", "1c1", "1rc", "1.rc0", "1dev0",
+                      "1.post1.dev0", "1a00", "1.2.3.4.1000000000", "1.2.3.dev1\n"],
+            "crane": ["a", "1:", "1:~", "00:1", "1-", "1-1-2", "1-2:0", "1a_3",
+                      "0000000000", "1a0000000000", "1-b0000000000", "1" + "a" * 64],
+        }.items():
+            for text in invalid + [None, [], {}, "１", True, 2]:
+                item = {"ecosystem": eco, "package": "p", "version": text}
+                for op, fields in [("releases", item), ("yanks", item), ("scans", {"packages": [item]}),
+                                   ("advisories", dict(advisory(ranges=[(text, None)]), ecosystem=eco))]:
+                    if text is None and op == "advisories":
+                        continue
+                    with self.subTest(eco=eco, version=text, op=op), self.refused():
+                        validate(op, dict(fields, day=0))
+        for eco in (None, [], 0, True, "Wren", "", "p"):
+            item = dict(packages(p="1.0.0")[0], ecosystem=eco)
+            for op, fields in [("releases", item), ("yanks", item), ("scans", {"packages": [item]}),
+                               ("advisories", dict(advisory(), ecosystem=eco))]:
+                with self.refused():
+                    validate(op, dict(fields, day=0))
+        validate("releases", dict(day=0, package="p", ecosystem="wren", version="1.0.0+" + "a" * 58))
+        validate("releases", dict(day=0, package="p", ecosystem="crane", version="1" + "a" * 63))
+        with self.refused():
+            validate("scans", {"day": 0, "packages": packages(p="0.0.0") + plain(p="1.0.0")})
+        with self.refused():
+            validate("freezes", {"day": 1, "deployment_id": "d", "from": 0, "until": 1})
+
 
 class State(Checks):
     def setUp(self):
@@ -130,10 +191,10 @@ class State(Checks):
     def post(self, op, day, ident=None, choose=None, **payload):
         body = dict(payload, day=day)
         validate(op, body)
-        if ident is not None:
+        if ident is not None and op != "freezes":
             self.state.check_path(op, ident, OPS)
         status, response = self.state.apply(op, ident, body, choose)
-        self.assertEqual(status, 201 if op in ("releases", "advisories", "plans") else 200)
+        self.assertEqual(status, 201 if op in ("releases", "advisories", "plans", "freezes") else 200)
         self.assertEqual(self.state.day, day)
         return response
 
@@ -173,7 +234,7 @@ class State(Checks):
         for name in ("z", "p"):
             self.post("releases", 0, package=name, version="0.0.1")
         scan = self.post("scans", 1, "a", packages=packages(z="0.0.1", p="0.0.1"))
-        self.assertEqual(scan["deployment"]["packages"], packages(p="0.0.1", z="0.0.1"))
+        self.assertEqual(scan["deployment"]["packages"], plain(p="0.0.1", z="0.0.1"))
         self.post("advisories", 2, **advisory())
         expected = self.page()
         self.assertEqual(expected["exposures"][0]["opened_day"], 2)
@@ -193,6 +254,64 @@ class State(Checks):
         self.assertEqual(scan["deployment"]["last_scan_day"], 1)
         self.assertEqual(initial["packages"], [])
 
+    def test_same_name_independent_ecosystems_and_rescans(self):
+        items, aliases = [], []
+        for eco, released, alias, fixed in [
+            ("wren", "1.0.0+build", "1.0.0+scan", "1.0.1-a"),
+            ("heron", "1", "0!1.0.0", "1.post1"),
+            ("plain", "1.0.0", "1.0.0", "2.0.0"),
+            ("crane", "1", "0:001-00", "1-a"),
+        ]:
+            item = dict(ecosystem=eco, package="p", version=released)
+            items.append(item)
+            aliases.append(dict(item, version=alias))
+            self.post("releases", 0, **item)
+            with self.refused(409, "already_released"):
+                self.post("releases", 0, **aliases[-1])
+            self.post("advisories", 0, ecosystem=eco, **advisory(eco, ranges=[(alias, fixed)]))
+            self.assertEqual(self.post("yanks", 0, **aliases[-1])["yank"], dict(item, day=0))
+            with self.refused(409, "already_yanked"):
+                self.post("yanks", 0, **item)
+        self.post("scans", 2, "a", packages=items)
+        self.post("scans", 3, "a0", packages=items)
+        scan = self.post("scans", 4, "a", packages=aliases)
+        self.assertEqual(scan["deployment"]["packages"], sorted(aliases, key=lambda p: p["ecosystem"]))
+        for item in aliases:
+            eco = item["ecosystem"]
+            row, = self.page(TEAM, ecosystem=eco)["exposures"]
+            self.assertEqual((row["version"], row["opened_day"], row["ecosystem"]),
+                             (item["version"], 2, eco))
+            page = self.page(ecosystem=eco, limit="1")
+            self.assertTrue(page["has_more"])
+            self.assertEqual(page["exposures"], [row])
+            page = self.page(ecosystem=eco, after="a/" + eco, limit="1")
+            self.assertFalse(page["has_more"])
+            self.assertEqual(page["exposures"][0]["deployment_id"], "a0")
+        self.post("scans", 5, "a", packages=[items[0]])
+        self.assertEqual(self.page(TEAM, ecosystem="crane")["exposures"], [])
+        self.post("exploited", 6, "heron")
+        self.assertEqual(self.summary()["exploited_open"], 1)
+        for invalid in ("", "HERON", "bogus"):
+            with self.refused():
+                self.page(ecosystem=invalid)
+
+    def test_freezes_including_adjacent_nested_and_overlapping_ranges(self):
+        with self.refused(404, "not_found"):
+            self.post("freezes", 0, "north", **{"deployment_id": "a0", "from": 1, "until": 2})
+        self.assertFalse(self.state.frozen("a0", 1))
+        rng = random.Random(72)
+        days = set()
+        for _ in range(150):
+            start = rng.randrange(300)
+            end = start + rng.randrange(8)
+            body = {"deployment_id": "a", "from": start, "until": end}
+            self.assertEqual(self.post("freezes", 0, "north", **body)["freeze"], dict(body, day=0))
+            days.update(range(start, end + 1))
+            self.assertEqual({d for d in range(310) if self.state.frozen("a", d)}, days)
+        self.post("freezes", 8, **{"deployment_id": "a", "from": 10, "until": 10**50})
+        self.assertTrue(self.state.frozen("a", 10**50))
+        self.assertFalse(self.state.frozen("a", 10**50 + 1))
+
     def test_disjoint_ranges_and_same_day_reopening(self):
         published = self.post("advisories", 0, **advisory(
             ranges=[(None, "1.2.0"), ("1.10.0", "2.0.0"), ("1.10.0", None)]))
@@ -207,6 +326,7 @@ class State(Checks):
         self.post("scans", 30, "a", packages=packages(p="1.10.0"))
         self.assertEqual(self.page()["exposures"], [{
             "deployment_id": "a", "advisory_id": "A", "package": "p", "version": "1.10.0",
+            "ecosystem": "plain",
             "opened_day": 0, "fix_by": 30, "exploited": True, "overdue": False,
         }])
         self.assertEqual(self.summary()["risk"], 1700)
@@ -224,9 +344,9 @@ class State(Checks):
             self.post("releases", 0, package="p", version=version)
         self.post("advisories", 0, **advisory(severity=90, ranges=[(None, "1.0.1")]))
         self.post("changes", 8, "a", criticality=5)
-        self.state.restore_scan("a", {"p": "1.0.0"}, 2, {"A": 0})
+        self.state.restore_scan("a", {("plain", "p"): "1.0.0"}, 2, {"A": 0})
         dep = self.state.read("deployment", "a", OPS, {})["deployment"]
-        self.assertEqual((dep["last_scan_day"], dep["packages"]), (2, packages(p="1.0.0")))
+        self.assertEqual((dep["last_scan_day"], dep["packages"]), (2, plain(p="1.0.0")))
         row, = self.page()["exposures"]
         self.assertEqual((row["opened_day"], row["fix_by"], row["overdue"]), (0, 7, True))
         self.assertEqual(self.summary(), {"day": 8, "open_exposures": 1, "overdue": 1,
@@ -243,8 +363,8 @@ class State(Checks):
         self.post("releases", 0, package="q", version="2.0.0")
         self.post("advisories", 0, **advisory(severity=90))
         self.post("exploited", 8, "A")
-        self.state.restore_scan("a", {"p": "1.0.0", "q": "2.0.0"}, 7, {"A": 0})
-        self.state.restore_scan("b", {"p": "1.0.0"}, 7, {"A": 7})
+        self.state.restore_scan("a", {("plain", "p"): "1.0.0", ("plain", "q"): "2.0.0"}, 7, {"A": 0})
+        self.state.restore_scan("b", {("plain", "p"): "1.0.0"}, 7, {"A": 7})
         self.assertEqual(self.summary(), {"day": 8, "open_exposures": 2, "overdue": 1,
                                          "exploited_open": 2, "risk": 9900})
         self.post("advisories", 8, **advisory("B", "q", 40))
@@ -301,7 +421,7 @@ class State(Checks):
         self.post("advisories", 0, **advisory(ranges=[(None, "0.0.1")]))
         self.post("scans", 1, "a", packages=packages(p="0.0.0"))
         latest = self.post("changes", 2, "a", windows=[2], criticality=3)
-        upgrade = {"deployment_id": "a", "package": "p", "version": "0.0.1"}
+        upgrade = {"deployment_id": "a", "ecosystem": "plain", "package": "p", "version": "0.0.1"}
 
         def choose(state, day, slots):
             self.assertEqual((day, slots), (2, 1))
@@ -400,7 +520,7 @@ class State(Checks):
                 late = day > start + delay
                 risk += crit[d] * severity * (10 if a in flagged else 1) * (5 if late else 1)
                 expected.append({
-                    "deployment_id": d, "advisory_id": a, "package": p,
+                    "deployment_id": d, "advisory_id": a, "package": p, "ecosystem": "plain",
                     "version": f"0.0.{installed[d][p]}", "opened_day": start,
                     "fix_by": start + delay, "exploited": a in flagged, "overdue": late,
                 })
