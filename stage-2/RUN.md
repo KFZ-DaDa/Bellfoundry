@@ -1,116 +1,150 @@
-# Exposure · stage 1
+# Exposure · stage 2
 
-## Build and start
+## Start the service
 
-Use this directory as the build context. This command runs the API on
-`http://127.0.0.1:8080` in the foreground.
+From this directory, build the image and start the API and dashboard together.
 
 ```sh
-docker build -t exposure:stage-1 . && docker run --name exposure-1 -e PORT=8080 -p 127.0.0.1:8080:8080 --cpus=2 --memory=3g exposure:stage-1
+docker build -t exposure:stage-2 . && docker run --name exposure-2 -e PORT=8080 -p 127.0.0.1:8080:8080 --cpus=2 --memory=3g exposure:stage-2
 ```
 
-In Windows PowerShell, run these lines together.
+In Windows PowerShell use these lines.
 
 ```powershell
-docker build -t exposure:stage-1 .
+docker build -t exposure:stage-2 .
 if ($LASTEXITCODE -eq 0) {
-    docker run --name exposure-1 -e PORT=8080 -p 127.0.0.1:8080:8080 --cpus=2 --memory=3g exposure:stage-1
+    docker run --name exposure-2 -e PORT=8080 -p 127.0.0.1:8080:8080 --cpus=2 --memory=3g exposure:stage-2
 }
 ```
 
-`GET /health` returns 200 after recovery. A new store starts without callers.
-Initialize it with `POST /_test/reset` using the stage 1 reset document, or
-`POST /_test/import` using an earlier `GET /_test/export` response. These test
-endpoints are unauthenticated, can replace state, and expose credential history.
-Keep them on a trusted interface and protect snapshots like credentials.
+The image runs as an unprivileged user with Python 3.12 and its standard
+library. The server needs no outbound network. To change the port, change
+`PORT` and the container side of the mapping together. `GET /health` returns
+200 when recovery is complete.
 
-The image needs only the Python 3.12 standard library. It runs under a numeric
-non-root user and needs no outbound connectivity. To change the listening port,
-set `PORT` and adjust the container side of the mapping together.
+A new database starts without callers. Initialize it with a JSON
+`POST /_test/reset` containing teams, deployments, feed, scanner and ops
+tokens, or use `POST /_test/import` with a complete export as the body.
+These test endpoints are unauthenticated and can replace state or expose
+credential history. Keep the service on a trusted interface and protect
+exports like credentials.
 
-## State and restart
+Open [Fleet overview](http://127.0.0.1:8080/dashboard) and enter the ops
+token. The page uses only its own origin. The five totals cover the fleet.
+The ecosystem filter applies to the first 50 matching exposure rows.
+Refresh keeps the filter and token. Lock fleet clears the display and the
+token. A failed read clears all fleet data. The page uses no browser storage.
 
-The default container database is `/state/exposure.sqlite3`. Restart the same
-container with `docker restart exposure-1`. For persistence when replacing the
-container, mount a Docker volume at `/state` on the first run. Locally,
-`python -B server.py` uses port 8080 and a database in the current directory
-unless `PORT` and `EXPOSURE_DB` are set. Run one service process per database.
+## API and state
 
-The service serializes API operations and commits the ordered command history
-in SQLite WAL mode with full synchronization before sending a result. A reset
-or verified import replaces the history in one transaction. Each write role
-is a logical caller even after token rotation. The request path and canonical
-JSON body identify retries, preserving array order. Following §4, a key binds
-after identity, permissions, path and body validation. It keeps stale-time and
-state refusals as well as successes.
+Use `Authorization: Bearer <token>` on protected routes. Each write also
+requires an `Idempotency-Key` and a JSON body with a nondecreasing integer
+`day`. After identity, authorization, path and body validation, keys bind to
+a logical caller and survive token rotation. A matching retry replays the
+first response, including stale-time and state refusals. Field order within
+objects is immaterial. Array order, version spelling and explicit versus
+omitted fields distinguish request bodies.
 
-Successful scans store ordered release references. Recovery restores each
-receipt's original deployment settings, then walks scan history backwards
-to find the uninterrupted affected interval for each open exposure. An
-advisory cannot open before publication. Recorded plans survive recovery
-without invoking the optimizer again. The portable archive uses compressed
-blocks, a SHA-256 integrity check and validated replay. Its checksum detects
-corruption and provides no authentication.
+A package is its ecosystem plus its name. Omitted ecosystems default to
+`plain`. The feed can publish releases and advisories, mark exploitation
+and yank a release. For example, a feed request to `POST /yanks` can use
+`{"ecosystem":"heron","package":"libz","version":"2.0","day":9}`.
+The answer uses the original release spelling. Yanks rule out new plans
+for that target while scans can still report it. Ops or the owning team
+can send `{"deployment_id":"d1","from":12,"until":15,"day":10}` to
+`POST /freezes`. Both endpoints of the interval are included.
 
-## Planning and verification
+Only scans replace installed packages. Ops can request `POST /plans` with
+`day` and `slots`, then the scanner reports what teams actually installed.
+Use `GET /summary` and `GET /exposures?ecosystem=heron&limit=50` to inspect
+the result. The exposure cursor is the last deployment ID and advisory
+ID joined by a slash in `after`.
 
-The planner sweeps released versions in numeric order, merging overlapping
-ranges before counting their weight. For every eligible installation it checks
-whether any newer release can close an exposure. It scores upgrades on the
-exposures they remove, retain and introduce, including the original deadlines
-of retained exposures. Among identical advisory sets it prefers the newest
-release.
+Restart the same container with `docker restart exposure-2`. Its database is
+`/state/exposure.sqlite3`. To keep state when replacing the container, mount
+a volume at `/state` on the first run. Locally, `python -B server.py` uses
+port 8080 and a database in the current directory unless `PORT` and
+`EXPOSURE_DB` are set. Use one process per database.
 
-To avoid spending the request budget on low-priority work, the planner first
-computes a ceiling on each eligible pair's gain. It stops only if no remaining
-pair can reach the cutoff for a full plan of nonnegative gains. For conflicting
-ranges it compares distinct advisory sets together in 64-bit fields of a Python
-integer. It precomputes the reward for each possible number of overdue days
-saved. Within one plan it shares calculations across versions with the same
-exposures and the same distinct newer choices. It checks opening dates and
-time to the next window for each installation, then applies criticality.
+The server serializes state changes and records each command in SQLite
+WAL mode with full synchronization before replying. A reset or validated
+import replaces the history in one transaction. `GET /_test/export` returns
+the portable archive. An import accepts this service's exports and the
+frozen stage 1 service's exports. Earlier packages become plain. A boundary
+in the history preserves the old response shape for prior retries, including
+completed plans and scans. A restart or a second transfer preserves that
+boundary. The archive checksum detects corruption and does not authenticate
+its source.
 
-If the number of distinct advisory sets across releases times the number
-of advisories for a package exceeds 65,536, the planner
-can narrow its search to the lowest base-risk fixes plus a low-risk choice
-from each of 16 sections of the distinct advisory sets in release order. It
-still checks every installation for a possible fix. This can miss a better
-destination when deployment-specific deadlines change the ranking.
+## Scheduling
 
-The policy projects risk to the next maintenance window, with more weight on
-risk per day when demand exceeds capacity. It uses integer arithmetic and
-estimates the pre-exploitation multiplier as one plus likelihood divided by
-1,000. This forecast affects ranking only. Summary risk uses the exact §11
-weights. When the remaining fixes would increase projected risk, the planner
-prefers eligible preventive upgrades that introduce no new known exposure.
-It fills any remaining slots while a further fix is possible.
+Versions are ordered within each ecosystem. The planner sweeps each
+advisory's merged ranges over the ordered releases and tracks the intersection
+of advisories across newer, unyanked targets. This finds even a one-release
+gap that closes an exposure. A scan can use a different spelling from the
+release. Plans always emit the release's spelling.
 
-Run the following checks from this directory with Python 3.12. The tests use
-temporary databases and loopback HTTP. No running service is needed.
+The policy estimates loss through the next unfrozen maintenance window,
+up to seven days. It considers the risk removed, retained and introduced
+by each destination. Retained exposures keep their deadlines. Exploited
+advisories count tenfold. The estimate for a currently unexploited advisory
+uses one plus its likelihood divided by 1,000. When capacity is scarce,
+the ranking puts more weight on loss per day. This forecast affects only
+the plan. Summary risk always uses the exact current weights.
+
+For plain packages each installation competes separately. For the other
+ecosystems, a destination competes on the combined savings across all
+eligible deployments. Each additional slot earns only its improvement over
+destinations already chosen. A deployment can move to a better choice
+without receiving a second upgrade of the same package. If all preferred
+targets fit, the planner can assign them directly. When the remaining
+fixes raise projected risk, it first looks for preventive work that adds
+no known exposure, then fills capacity while another fix is possible.
+
+Different releases with the same known advisory set are interchangeable
+for current risk. The planner normally favors the newest. On lines where
+most advisories spare the earliest release it can select a smaller jump
+that keeps exactly the same advisory set and remains newer than every
+installation sharing that slot. Future releases, team deployments, exploit
+flags and capacity are unknown. The greedy choice cannot guarantee a
+globally optimal quarter.
+
+## Verification
+
+The standard-library checks use temporary databases, generated fleets and
+loopback servers. Run them from this directory with Python 3.12.
 
 ```sh
 python -B -m unittest discover -v
-python -B comparison.py --seeds 3
+python -B comparison.py --start 6 --seeds 3
 python -B check_limits.py --weekly
-python -B check_limits.py --days 180
+python -B check_limits.py --weekly --pooled
+python -B check_limits.py --contested
+python -B check_limits.py --days 180 --pooled
 ```
 
-The comparison applies each day's plan through scans and sums the resulting
-daily loss. It compares §14, an immediate net-risk policy and the service on
-the same deterministic synthetic quarters. The scenarios vary capacity,
-publication bursts, overlapping risks and the reliability of likelihood
-estimates. They measure policy tradeoffs on generated inputs. Future
-publications, scans, exploitation and available slots are unknown to the
-planner, so a lower loss on every possible quarter cannot be guaranteed.
+The comparison applies each plan through scans and sums the resulting
+daily risk on matched synthetic quarters. It compares the published
+starting policy, immediate risk reduction, preventive updates, newest
+ties and the service. These scenarios measure tradeoffs on generated data.
 
-The weekly check gives all 9,000 installations the same maintenance window.
-It tests three plans on varied installations, then three after fresh imports
-of a fleet with identical versions and 180,000 exploited, overdue exposures.
-The latter checks the exact order of 1,000 upgrades and a risk total of
-4,500,000,000. The 180-day scale run takes
-several minutes. It creates 300 deployments,
-3,000 releases and 600 advisories, runs full scans and 1,000-slot plans, then
-rescans upgraded deployments. It compares the restored summary, first page
-of exposures, selected retries and complete export after import and restart.
-These timings cover application work and local SQLite recovery. The HTTP
-contract tests separately exercise loopback transport and abrupt shutdown.
+The weekly checks put 300 deployments and 9,000 installations into the same
+window with 3,000 releases and 600 advisories. They cover distinct and
+identical installations, including 180,000 overdue exploited exposures.
+The contested check varies the shared budget from 8 to 150 slots.
+The multi-day check also verifies import, restart, sampled replies and
+archive equality. It can take several minutes. These timings measure the
+application and local database work without HTTP transport.
+
+When Playwright and its Chromium headless shell are already available,
+set `PLAYWRIGHT_BROWSERS_PATH` to the browser installation and run these commands.
+
+```sh
+python -B check_dashboard.py
+python -B -m unittest test_gauge_dashboard -v
+```
+
+These optional checks use fresh, isolated browser contexts against a
+temporary loopback instance. They cover token rejection, keyboard access,
+filters, exact visible rows, refresh, delayed responses, small screens
+and same-origin requests. Browser tools are unnecessary for the image.

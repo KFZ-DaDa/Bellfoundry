@@ -1,189 +1,237 @@
-"""Cross-check numeric, eligibility and destination decisions by enumeration."""
+"""Check the planner against independently enumerated costs and legal upgrades."""
 
 import random
 from types import SimpleNamespace
 import unittest
 
-from planner import _Catalog, _candidates, choose
+from domain import version_key
+from planner import _Bids, _Catalog, _intervals, _pack, _total, _unpack, choose
 
 
 def _v(i):
     return f"0.{i}.0"
 
 
-def _advisory(i, spans, severity, likelihood=0, exploited=False):
-    return {"advisory_id": str(i), "package": "p", "severity": severity,
-            "published_day": 0, "exploited_day": 0 if exploited else None,
+def _advisory(aid, spans, severity, likelihood=0, exploited=False, name=("plain", "p")):
+    return {"advisory_id": str(aid), "ecosystem": name[0], "package": name[1],
+            "severity": severity, "published_day": 0, "exploited_day": 0 if exploited else None,
             "likelihood": likelihood,
             "ranges": [{"introduced": None if a is None else _v(a),
                         "fixed": None if b is None else _v(b)} for a, b in spans]}
 
 
+def _releases(values, eco="plain"):
+    return {version_key(_v(i), eco): _v(i) for i in values}
+
+
+def _catalog(ads, count, eco="plain", yanked=()):
+    return _Catalog((eco, "p"), _releases(range(count), eco),
+                    set(_releases(yanked, eco)), ads, 1)
+
+
+def _state(ads, releases, installed, exposures):
+    return SimpleNamespace(
+        releases=releases, advisories={a["advisory_id"]: a for a in ads}, exposures=exposures,
+        deployments={did: {"packages": items, "criticality": 1, "windows": list(range(7))}
+                     for did, items in installed.items()}, yanked={}, frozen=lambda d, day: False)
+
+
 class PlannerTests(unittest.TestCase):
-    def test_shared_destination_scores_keep_distinct_deadlines_and_windows(self):
-        # 0 and 1 have both advisories. 2..4 retain only A, 5..7 only B.
-        # Equivalent versions must tie in favor of the last one in each set.
-        a = _advisory("A", [(None, 5)], 90)
-        b = _advisory("B", [(None, 2), (5, None)], 95)
-        catalog = _Catalog([_v(i) for i in range(8)], [a, b], 12, 1)
-        cases = [
-            ({"A": 0, "B": 12}, 1, 7, 450),
-            ({"A": 12, "B": 0}, 1, 4, 475),
-            ({"A": 6, "B": 12}, 1, 4, 95),
-            # A becomes late on day 14. Five of the seven days count 5x.
-            ({"A": 6, "B": 12}, 7, 7, 90 * (7 + 4 * 5)),
-        ]
-        for opened, gap, target, gain in cases + cases[::-1]:
-            self.assertEqual(catalog.best(_v(0), dict(opened), gap), (_v(target), 1000 * gain))
-        # Only A can be overdue when B was just published.
-        recent = _Catalog([_v(i) for i in range(8)], [a, dict(b, published_day=10)], 12, 1)
-        self.assertEqual(recent.best(_v(1), {"A": 0, "B": 10}, 1), (_v(7), 450000))
-        self.assertEqual(recent.best(_v(1), {"A": 8, "B": 12}, 1), (_v(4), 95000))
+    def test_pooled_gain_sum_across_partial_and_complete_words(self):
+        rng = random.Random(606)
+        for n in (1, 2, 19, 20, 21, 40, 80, 160, 161, 299, 300):
+            values = [rng.randrange(1 << 55) for _ in range(n)]
+            self.assertEqual(_total(_pack(values)), sum(values))
 
-    def test_repeated_advisory_set_can_have_different_newer_choices(self):
-        # Both 0 and 2 carry A and B, but only 0 can use the release at 1.
-        a = _advisory("A", [(None, 1), (2, None)], 97)
-        b = _advisory("B", [(None, 3)], 50)
-        catalog = _Catalog([_v(i) for i in range(5)], [a, b], 10, 1)
-        for _ in range(2):
-            opened = {"A": 0, "B": 0}
-            self.assertEqual(catalog.best(_v(0), opened, 1), (_v(1), 485000))
-            self.assertEqual(catalog.best(_v(2), opened, 1), (_v(4), 50000))
+    def test_shared_ranges_accept_equivalent_boundaries(self):
+        versions = [version_key(s, "heron") for s in ("1", "2.0", "3", "4.0")]
+        bounds = [{"introduced": "0!2.0.0", "fixed": "3.0"},
+                  {"introduced": "3", "fixed": "4"},
+                  {"introduced": "2", "fixed": "3.5"}]
+        self.assertEqual(_intervals(versions, bounds, "heron"), [(1, 3)])
 
-    def test_enumerated_destination_costs(self):
-        rng = random.Random(125)
-        for _ in range(90):
-            day = rng.randrange(230)
-            numbers = sorted(rng.sample(range(18), rng.randint(2, 18)))
-            ads = []
-            memberships = {v: set() for v in numbers}
-            for i in range(rng.randint(1, 20)):
+    def test_shared_destination_preserves_per_deployment_deadlines_and_windows(self):
+        # Versions 0 and 1 have both issues, 2..4 retain A and 5..7 retain B.
+        ads = [_advisory("A", [(None, 5)], 90), _advisory("B", [(None, 2), (5, None)], 95)]
+        cat = _catalog(ads, 8, "wren")
+        cases = [({"A": 0, "B": 12}, 1, 7, 450), ({"A": 12, "B": 0}, 1, 4, 475),
+                 ({"A": 6, "B": 12}, 1, 4, 95), ({"A": 6, "B": 12}, 7, 7, 90 * (7 + 4 * 5))]
+        jobs = [(0, str(i), gap, 1) for i, (_, gap, _, _) in enumerate(cases)]
+        opened = {str(i): row for i, (row, *_) in enumerate(cases)}
+        bids = _Bids(cat, list(reversed(jobs)), opened, 12, 32)
+        self.assertEqual(bids.winners, [c[2] for c in cases])
+        self.assertEqual(bids.savings, [((c[3] * 1000 * 512) << 10) + 1 for c in cases])
+
+    def test_enumerated_target_scores_and_eligibility(self):
+        # The scalar oracle visits each day, each matching advisory and
+        # each eligible destination independently. No packed operations.
+        rng = random.Random(1421)
+        for _ in range(85):
+            day, urgency = rng.randrange(230), rng.randint(0, 32)
+            eco = rng.choice(("plain", "heron", "wren", "crane"))
+            n = rng.randint(3, 25)
+            yanked = {v for v in range(n) if rng.random() < .2}
+            ads, memberships = [], [set() for _ in range(n)]
+            for i in range(rng.randint(1, 25)):
                 spans = []
-                for _ in range(rng.randint(1, 6)):
-                    a, b = sorted(rng.sample(range(-1, 20), 2))
-                    spans.append((a if a >= 0 else None, b if b < 19 else None))
-                    for v in numbers:
-                        if a <= v < b:
-                            memberships[v].add(i)
-                ads.append(_advisory(i, spans, rng.randint(0, 100),
-                                     rng.randint(0, 1000), rng.random() < .2))
-            table = _Catalog([_v(v) for v in reversed(numbers)], ads, day, 1)
-            for current in numbers:
-                initial = memberships[current]
-                for gap in (1, 3, 7):
-                    opened = {str(i): rng.randint(0, day) for i in initial}
+                for _ in range(rng.randint(1, 5)):
+                    a, b = sorted(rng.sample(range(-1, n + 1), 2))
+                    spans.append((a if a >= 0 else None, b if b < n else None))
+                    for v in range(max(a, 0), b):
+                        memberships[v].add(i)
+                ads.append(_advisory(i, spans, rng.randint(0, 100), rng.randint(0, 1000),
+                                     rng.random() < .2, (eco, "p")))
+            cat = _catalog(ads, n, eco, yanked)
+            opened, jobs = {}, []
+            for i in range(n):
+                options = [v for v in range(i + 1, n) if v not in yanked]
+                fixable = {a for a in memberships[i] if any(a not in memberships[v] for v in options)}
+                self.assertEqual(cat.can_close[i], sum(1 << a for a in fixable))
+                neutral = [v for v in options if memberships[v] <= memberships[i]]
+                self.assertEqual(cat.neutral(i), max(neutral, default=None))
+                if not fixable:
+                    continue
+                for copy in range(3):
+                    did = f"{i}-{copy}"
+                    jobs.append((i, did, rng.randint(1, 7), rng.randint(1, 5)))
+                    opened[did] = {str(a): rng.randint(0, day) for a in memberships[i]}
+            if not jobs:
+                continue
+            bids = _Bids(cat, jobs, opened, day, urgency)
+            offers = {j: _unpack(vector, len(jobs)) for j, vector in bids.offers()}
+            # Last scans may be later than a retained opening, never earlier
+            # here since these advisories were all published on day zero.
+            scans = {d: rng.randint(max(row.values()), day) for d, row in opened.items()}
+            optimized = _Bids(cat, jobs, opened, day, urgency, scans)
+            self.assertEqual((optimized.winners, optimized.savings), (bids.winners, bids.savings))
+            self.assertEqual(list(optimized.offers()), list(bids.offers()))
+            for k, (i, did, gap, criticality) in enumerate(bids.jobs):
+                def cost(v):
+                    total = 0
+                    for a in memberships[v]:
+                        adv = ads[a]
+                        s = adv["severity"]
+                        lifetime = 7 if s >= 90 else 30 if s >= 70 else 90 if s >= 40 else 180
+                        due = opened[did].get(str(a), day) + lifetime
+                        rate = 10000 if adv["exploited_day"] is not None else 1000 + adv["likelihood"]
+                        total += s * rate * sum(5 if d > due else 1 for d in range(day, day + gap))
+                    weighted = total * criticality * ((16 * (urgency * gap + 32 - urgency) + gap // 2) // gap)
+                    return (weighted << 10) + len(memberships[v])
 
-                    def cost(v):
-                        total = 0
-                        for i in memberships[v]:
-                            a = ads[i]
-                            s = a["severity"]
-                            lifetime = 7 if s >= 90 else 30 if s >= 70 else 90 if s >= 40 else 180
-                            due = opened.get(str(i), day) + lifetime
-                            rate = 10000 if a["exploited_day"] is not None else 1000 + a["likelihood"]
-                            total += s * rate * sum(5 if d > due else 1 for d in range(day, day + gap))
-                        return total
+                scores = {v: cost(i) - cost(v) for v in range(i + 1, n) if v not in yanked}
+                best = max(scores, key=lambda v: (scores[v], v))
+                self.assertEqual((bids.winners[k], bids.savings[k]), (best, scores[best]))
+                if eco != "plain":
+                    for v, vector in offers.items():
+                        self.assertEqual(vector[k], max(0, scores.get(v, 0)))
+                    if scores[best] > 0:
+                        self.assertIn(best, offers)
 
-                    options = [(cost(v), len(memberships[v]), -v) for v in numbers
-                               if v > current and initial - memberships[v]]
-                    actual = table.best(_v(current), opened, gap)
-                    if not options:
-                        self.assertIsNone(actual)
-                    else:
-                        loss, _, neg_v = min(options)
-                        self.assertEqual(actual, (_v(-neg_v), cost(current) - loss))
+    def test_pooled_slot_beats_best_single_deployment(self):
+        plain, pooled = ("plain", "lib"), ("wren", "lib")
+        ads = [_advisory("p", [(None, 1)], 91, name=plain),
+               _advisory("w", [(None, 1)], 48, name=pooled)]
+        state = _state(ads, {plain: _releases([0, 1]), pooled: _releases([0, 1], "wren")},
+                       {"a": {plain: _v(0), pooled: _v(0) + "+tag"}, "b": {pooled: _v(0)}},
+                       {"a": {"p": 0, "w": 0}, "b": {"w": 0}})
+        result = choose(state, 0, 1)
+        self.assertEqual(result, [{"deployment_id": d, "ecosystem": "wren", "package": "lib",
+                                   "version": _v(1)} for d in ("a", "b")])
+        self.assertEqual(len(choose(state, 0, 2)), 3)
+        state.frozen = lambda did, day: did == "a"
+        self.assertEqual(choose(state, 0, 1), [result[1]])
+        state.yanked[pooled] = {version_key(_v(1), "wren")}
+        self.assertEqual(choose(state, 0, 10), [])
 
-    def test_many_closures_and_reintroductions(self):
-        # The newest version reopens another vulnerability. 0.10.0 is
-        # numerically newer than 0.9.0 and leaves both original issues fixed.
-        ads = [_advisory("a", [(None, 9)], 52),
-               _advisory("b", [(None, 10)], 65),
-               _advisory("c", [(11, None)], 95, exploited=True)]
-        state = SimpleNamespace(
-            releases={"p": {_v(n) for n in (1, 9, 10, 11)}},
-            advisories={a["advisory_id"]: a for a in ads},
-            exposures={"d": {"a": 2, "b": 2}, "other": {"a": 2, "b": 2}},
-            deployments={
-                "d": {"packages": {"p": _v(1)}, "windows": [0], "criticality": 1},
-                "other": {"packages": {"p": _v(1)}, "windows": [1], "criticality": 5}})
-        self.assertEqual(choose(state, 7, 10), [{"deployment_id": "d", "package": "p",
-                                                "version": _v(10)}])
-        self.assertEqual(choose(state, 7, 0), [])
-        self.assertEqual(choose(state, 9, 1000), [])
+    def test_second_slot_prices_only_incremental_savings(self):
+        # The same two deployments can take either target. The second target
+        # can improve one assignment, but not by as much as an unrelated fix.
+        a, b = ("heron", "x"), ("plain", "x")
+        ads = [_advisory("A", [(None, 1), (2, None)], 92, name=a),
+               _advisory("B", [(None, 2)], 92, name=a),
+               _advisory("C", [(None, 1)], 50, name=b)]
+        state = _state(ads, {a: _releases([0, 1, 2], "heron"), b: _releases([0, 1])},
+                       {"a": {a: _v(0)}, "b": {a: _v(0)}, "c": {b: _v(0)}},
+                       {"a": {"A": 0, "B": 12}, "b": {"A": 12, "B": 0}, "c": {"C": 12}})
+        state.deployments["a"]["criticality"] = 3
+        ads[2]["exploited_day"] = 12
+        result = choose(state, 12, 2)
+        self.assertEqual({u["deployment_id"] for u in result}, {"a", "b", "c"})
+        self.assertEqual([u["version"] for u in result if u["ecosystem"] == "heron"], [_v(1)] * 2)
+        full = choose(state, 12, 3)
+        self.assertEqual({u["deployment_id"]: u["version"] for u in full},
+                         {"a": _v(1), "b": _v(2), "c": _v(1)})
 
-    def test_zero_severity_is_still_mandatory(self):
-        ads = [_advisory(0, [(0, 1), (2, None)], 0)]
-        state = SimpleNamespace(
-            releases={"p": {_v(0), _v(1), _v(2)}},
-            advisories={"0": ads[0]},
-            exposures={"x": {"0": 0}},
-            deployments={"x": {"packages": {"p": _v(0)}, "windows": [1], "criticality": 1}})
-        self.assertEqual(choose(state, 1, 2), [{"deployment_id": "x", "package": "p",
-                                               "version": _v(1)}])
+    def test_reassignment_to_common_target_can_beat_individual_choices(self):
+        # Opposite deadlines favor different targets. A compromise that
+        # retains one moderate issue is best for the combined slot.
+        name = ("crane", "p")
+        ads = [_advisory("A", [(None, 1), (2, 3)], 94, name=name),
+               _advisory("B", [(None, 2)], 94, name=name),
+               _advisory("C", [(3, None)], 98, name=name)]
+        state = _state(ads, {name: _releases([0, 1, 2, 3], "crane")},
+                       {"a": {name: _v(0)}, "b": {name: _v(0)}},
+                       {"a": {"A": 0, "B": 12}, "b": {"A": 12, "B": 0}})
+        self.assertEqual([u["version"] for u in choose(state, 12, 1)], [_v(3)] * 2)
 
-    def test_narrow_fix_among_conflicting_releases_is_not_lost(self):
-        # The sole fix opens a different risk. Every regional risk minimum
-        # could omit this one release, but the pair still requires a slot.
-        ads = [_advisory("old", [(None, 153), (154, None)], 70),
-               _advisory("new", [(153, 154)], 100, exploited=True)]
-        # More than 65,536 distinct set/advisory combinations force the
-        # bounded search even after repeated coverage has been compressed.
-        for i in range(300):
+    def test_wide_catalog_and_one_narrow_fix(self):
+        ads = [_advisory("old", [(None, 153), (154, None)], 70)]
+        for i in range(599):
             ads.append(_advisory(i, [(300 + i, 301 + i)], 50))
-        table = _Catalog([_v(i) for i in range(3000)], ads, 90, 1)
-        self.assertEqual(table.best(_v(0), {"old": 1}, 7),
-                         (_v(153), 7 * (350000 - 1000000)))
-        self.assertIsNone(table.best(_v(154), {"old": 1}, 7))
+        cat = _catalog(ads, 3000, "heron", (2999,))
+        jobs = [(0, str(i), 7, 5) for i in range(300)]
+        opened = {str(i): {"old": 1} for i in range(300)}
+        bids = _Bids(cat, jobs, opened, 90, 32)
+        self.assertEqual(bids.winners, [153] * 300)
+        self.assertEqual(cat.can_close[154], 0)
 
-    def test_wide_choice_prices_retained_deadlines(self):
-        ads = [_advisory("a", [(None, 100)], 96), _advisory("b", [(None, 5), (100, None)], 82)]
-        table = _Catalog([_v(i) for i in range(260)], ads, 100, 1)
-        self.assertEqual(table.best(_v(0), {"a": 1, "b": 100}, 7), (_v(259), 480000 * 7))
-        self.assertEqual(table.best(_v(0), {"a": 100, "b": 1}, 7), (_v(99), 410000 * 7))
+    def test_future_freeze_increases_priority_without_blocking_today(self):
+        p = ("plain", "p")
+        state = _state([_advisory(1, [(None, 1)], 80)], {p: _releases([0, 1])},
+                       {d: {p: _v(0)} for d in "ab"}, {d: {"1": 0} for d in "ab"})
+        self.assertEqual(choose(state, 1, 1)[0]["deployment_id"], "a")
+        state.frozen = lambda did, day: did == "b" and 2 <= day <= 5
+        self.assertEqual(choose(state, 1, 1)[0]["deployment_id"], "b")
+        self.assertEqual(choose(state, 2, 1)[0]["deployment_id"], "a")
 
-    def test_priority_bound_keeps_every_winner_and_tie_break(self):
-        rng = random.Random(310)
-        ads = {}
-        names = ("a", "b", "c")
-        for p in names:
-            for i in range(10):
-                ident = p + str(i)
-                spans = [(None, 3 + 6 * i), (6 + 6 * i, None)]
-                ads[ident] = dict(_advisory(ident, spans, rng.randint(35, 100),
-                                            rng.randint(0, 1000), i % 4 == 0), package=p)
-        state = SimpleNamespace(advisories=ads, exposures={}, deployments={},
-                                releases={p: {_v(i) for i in range(100)} for p in names})
-        for i in reversed(range(48)):
-            did = f"d{i}"
-            state.deployments[did] = {"packages": {p: _v(0) for p in names},
-                                      "windows": [0] if i % 2 else [0, 2],
-                                      "criticality": i % 5 + 1}
-            age = rng.choice((0, 7, 28, 35, 90, 100))
-            state.exposures[did] = {aid: 112 - age for aid in ads}
-        jobs = list(_candidates(state, 112))
-        self.assertEqual(len(jobs), 144)
-        for slots in (1, 2, 15, 59, 101, 144, 1000):
-            def priority(job):
-                did, name, _, gain, gap = job
-                factor = slots * gap + max(0, len(jobs) - slots)
-                return -gain * factor * (420 // gap), did, name
-            expected = [{"deployment_id": d, "package": p, "version": v}
-                        for d, p, v, _, _ in sorted(jobs, key=priority)[:slots]]
-            self.assertEqual(choose(state, 112, slots), expected)
+    def test_mature_target_keeps_shared_slot_and_cache_tracks_feed(self):
+        p = ("heron", "p")
+        ads = [_advisory(i, [(1, 3)], 73, name=p) for i in range(2)]
+        state = _state(ads, {p: _releases(range(6), "heron")},
+                       {"a": {p: _v(1)}, "b": {p: _v(2)}},
+                       {d: {"0": 1, "1": 1} for d in "ab"})
+        self.assertEqual([u["version"] for u in choose(state, 1, 1)], [_v(3)] * 2)
+        state.yanked[p] = {version_key(_v(3), "heron")}
+        self.assertEqual([u["version"] for u in choose(state, 2, 1)], [_v(4)] * 2)
+        state.advisories["x"] = _advisory("x", [(4, 5)], 100, name=p)
+        self.assertEqual([u["version"] for u in choose(state, 3, 1)], [_v(5)] * 2)
+        state.releases[p].update(_releases([6], "heron"))
+        state.yanked[p].add(version_key(_v(5), "heron"))
+        self.assertEqual([u["version"] for u in choose(state, 3, 1)], [_v(6)] * 2)
+
+    def test_full_fleet_lane_bound_and_zero_severity(self):
+        for severity in (100, 0):
+            ads = [_advisory(i, [(None, 1)], severity, exploited=True) for i in range(600)]
+            cat = _catalog(ads, 3, "heron")
+            jobs = [(0, str(i), 7, 5) for i in range(300)]
+            opened = {str(i): dict.fromkeys((str(k) for k in range(600)), 0) for i in range(300)}
+            bids = _Bids(cat, jobs, opened, 181, 32)
+            expected = 600 * severity * 10000 * 5 * 5 * 7 * 512
+            self.assertEqual(bids.savings, [(expected << 10) + 600] * 300)
+            self.assertEqual(sum(bids.savings), _total(next(bids.offers())[1]))
 
     def test_prevention_is_eligible_and_does_not_hide_required_closures(self):
-        ads = [_advisory(1, [(None, 1)], 20), _advisory(2, [(1, None)], 99, exploited=True)]
-        state = SimpleNamespace(
-            releases={"p": {_v(0), _v(1)}, "q": {_v(0), _v(1)}},
-            advisories={a["advisory_id"]: a for a in ads},
-            exposures={"d": {"1": 0}, "off": {}},
-            deployments={"d": {"packages": {"p": _v(0), "q": _v(0)},
-                               "criticality": 1, "windows": [1]},
-                         "off": {"packages": {"q": _v(0)}, "criticality": 5, "windows": [0]}})
-        self.assertEqual(choose(state, 1, 1), [{"deployment_id": "d", "package": "q",
-                                               "version": _v(1)}])
-        self.assertEqual({(row["deployment_id"], row["package"]) for row in choose(state, 1, 10)},
+        p, q = ("plain", "p"), ("plain", "q")
+        ads = [_advisory(1, [(0, 1)], 20), _advisory(2, [(1, None)], 99, exploited=True)]
+        state = _state(ads, {p: _releases([0, 1]), q: _releases([0, 1])},
+                       {"d": {p: _v(0), q: _v(0)}, "other": {q: _v(0)}},
+                       {"d": {"1": 0}, "other": {}})
+        state.deployments["other"]["windows"] = [0]
+        self.assertEqual(choose(state, 1, 1), [{"deployment_id": "d", "ecosystem": "plain",
+                                                "package": "q", "version": _v(1)}])
+        self.assertEqual({(u["deployment_id"], u["package"]) for u in choose(state, 1, 10)},
                          {("d", "q"), ("d", "p")})
+        self.assertEqual(choose(state, 1, 0), [])
 
 
 if __name__ == "__main__":

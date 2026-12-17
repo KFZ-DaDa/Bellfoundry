@@ -16,10 +16,11 @@ from server import Service
 from storage import encode
 
 
-def run(days):
+def run(days, pooled=False):
     api = Service(":memory:")
     rng = random.Random(307)
     names = [f"pkg-{p}" for p in range(30)]
+    ecosystem = "heron" if pooled else "plain"
     setup = {
         "teams": [{"team_id": f"t{i}", "token": f"team{i}"} for i in range(20)],
         "deployments": [{"deployment_id": f"d{i}", "team_id": f"t{i % 20}",
@@ -45,11 +46,13 @@ def run(days):
 
     for name in names:
         for v in range(100):
-            write("/releases", {"day": 0, "package": name, "version": f"1.{v}.0"}, "f")
+            write("/releases", {"day": 0, "ecosystem": ecosystem, "package": name,
+                                "version": f"1.{v}.0"}, "f")
     for i in range(600):
         ranges = [{"introduced": f"1.{j * 10}.0", "fixed": f"1.{j * 10 + 1 + i % 9}.0"}
                   for j in range(10)]
-        write("/advisories", {"advisory_id": f"a{i}", "package": names[i % len(names)],
+        write("/advisories", {"advisory_id": f"a{i}", "ecosystem": ecosystem,
+                              "package": names[i % len(names)],
                               "ranges": ranges, "severity": 90 + i % 11,
                               "likelihood": i, "day": 0}, "f")
     print("Created 300 deployments, 3,000 releases and 600 advisories.", flush=True)
@@ -60,20 +63,24 @@ def run(days):
         active = {}
         for dep in setup["deployments"]:
             did = dep["deployment_id"]
-            packages = {p: f"1.{rng.randrange(10)}.0" for p in names}
+            packages = {p: (f"1.{rng.randrange(7)}" if pooled else f"1.{rng.randrange(10)}.0")
+                        for p in names}
             active[did] = packages
-            _scan(write, day, did, packages, did == "d0" and day in (0, days - 1))
+            _scan(write, day, did, packages, did == "d0" and day in (0, days - 1), ecosystem)
         start = perf_counter()
         response = write("/plans", {"day": day, "slots": 1000}, "o", day in (0, days - 1))
         timings.append(perf_counter() - start)
         upgrades = json.loads(response)["plan"]["upgrades"]
-        assert len(upgrades) == 1000
+        assert all(u["ecosystem"] == ecosystem for u in upgrades)
+        assert len(upgrades) == (9000 if pooled else 1000)
+        if pooled:
+            assert len({(u["package"], u["version"]) for u in upgrades}) == 30
         changes = defaultdict(dict)
         for job in upgrades:
             changes[job["deployment_id"]][job["package"]] = job["version"]
         for did, replacements in changes.items():
             active[did].update(replacements)
-            _scan(write, day, did, active[did])
+            _scan(write, day, did, active[did], ecosystem=ecosystem)
         if (day + 1) % 30 == 0:
             print("Finished day", day, "operations", sequence, flush=True)
 
@@ -108,7 +115,7 @@ def run(days):
     print("Matched summary, first page, sampled receipts and exact archive after both recoveries.")
 
 
-def weekly(identical=False):
+def weekly(identical=False, pooled=False, contested=False):
     """Stress one simultaneous window, including ties at full fleet size."""
     rng = random.Random(148)
     api = Service(":memory:")
@@ -122,8 +129,11 @@ def weekly(identical=False):
     status, _ = api.handle("POST", "/_test/reset", raw=encode(setup))
     assert status == 204
     names = [f"p{i}" for i in range(30)]
+    ecosystem = "wren" if pooled else "plain"
 
     def write(path, body, role, remember=False):
+        if "package" in body:
+            body["ecosystem"] = ecosystem
         key = str(len(api.session.archive.records))
         status, data = api.handle("POST", path, "Bearer " + role, key, encode(body))
         assert status in (200, 201)
@@ -157,41 +167,49 @@ def weekly(identical=False):
     for i in range(300):
         installed = {p: version(0 if identical else rng.randrange(60)) for p in names}
         active[str(i)] = installed
-        _scan(write, 0 if identical else i // 2, str(i), installed)
+        _scan(write, 0 if identical else i // 2, str(i), installed, ecosystem=ecosystem)
     if identical:
         status, snapshot = api.handle("GET", "/_test/export")
         assert status == 200
-        expected = [{"deployment_id": d, "package": p, "version": version(20)}
-                    for d in sorted(active) for p in sorted(names)][:1000]
+        expected = [(d, ecosystem, p, version(20)) for d in sorted(active)
+                    for p in sorted(names)][:9000 if pooled else 1000]
     # Leave scans unchanged to measure repeated service decisions on the
     # same difficult inventory as its deadlines advance.
     days = (14, 21, 28) if identical else (154, 161, 168)
-    for day in days:
+    for day, slots in zip(days, (8, 32, 150) if contested else (1000,) * 3):
         if identical:
             status, _ = api.handle("POST", "/_test/import", raw=snapshot)
             assert status == 204
         start = perf_counter()
-        raw = write("/plans", {"day": day, "slots": 1000}, "o")
+        raw = write("/plans", {"day": day, "slots": slots}, "o")
         elapsed = perf_counter() - start
         upgrades = json.loads(raw)["plan"]["upgrades"]
         if identical:
-            assert upgrades == expected
+            assert sorted((u["deployment_id"], u["ecosystem"], u["package"], u["version"])
+                          for u in upgrades) == expected
             status, raw = api.handle("GET", "/summary", "Bearer o")
             assert status == 200 and json.loads(raw) == {
                 "day": day, "open_exposures": 180000, "overdue": 180000,
                 "exploited_open": 180000, "risk": 4500000000,
             }
-        assert len(upgrades) == len({(u["deployment_id"], u["package"]) for u in upgrades}) == 1000
+        assert len(upgrades) == len({(u["deployment_id"], u["package"]) for u in upgrades})
+        if pooled:
+            assert 30 <= len(upgrades) <= 9000
+            assert len({(u["package"], u["version"]) for u in upgrades}) <= slots
+        else:
+            assert len(upgrades) == 1000
         for item in upgrades:
             old = active[item["deployment_id"]][item["package"]]
             assert int(old.split(".")[1]) < int(item["version"].split(".")[1]) < 100
         mode = "Identical" if identical else "Varied"
-        print("%s installations on day %d, plan %.3f s" % (mode, day, elapsed), flush=True)
+        print("%s %s on day %d, %d slots, %d upgrades, plan %.3f s" %
+              (mode, ecosystem, day, slots, len(upgrades), elapsed), flush=True)
     api.journal.close()
 
 
-def _scan(write, day, did, packages, remember=False):
-    body = {"day": day, "packages": [{"package": p, "version": v} for p, v in packages.items()]}
+def _scan(write, day, did, packages, remember=False, ecosystem="plain"):
+    body = {"day": day, "packages": [{"ecosystem": ecosystem, "package": p, "version": v}
+                                     for p, v in packages.items()]}
     write(f"/deployments/{did}/scans", body, "s", remember)
 
 
@@ -199,11 +217,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=180)
     parser.add_argument("--weekly", action="store_true", help="run the simultaneous-window stress case")
+    parser.add_argument("--pooled", action="store_true", help="share slots across installations")
+    parser.add_argument("--contested", action="store_true", help="vary shared capacity from 8 to 150")
     args = parser.parse_args()
     if not 1 <= args.days <= 180:
         parser.error("days must be in [1, 180]")
-    if args.weekly:
-        weekly()
-        weekly(identical=True)
+    if args.contested:
+        weekly(pooled=True, contested=True)
+    elif args.weekly:
+        weekly(pooled=args.pooled)
+        weekly(identical=True, pooled=args.pooled)
     else:
-        run(args.days)
+        run(args.days, args.pooled)
