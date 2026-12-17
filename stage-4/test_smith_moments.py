@@ -3,6 +3,7 @@
 from itertools import takewhile
 import random
 import unittest
+from unittest.mock import patch
 
 from domain import Domain, validate
 from test_domain import Checks, OPS, RESET, advisory, packages
@@ -123,6 +124,40 @@ class Moments(Checks):
         self.scan(4, 1)
         self.scan(3, 1)
         self.assertEqual(self.row()["opened_day"], 4)
+
+    def test_replay_can_reuse_decoded_keys_and_expand_openings_once(self):
+        self.post("advisories", 0, **dict(advisory(severity=90), ranges=ranges(1)))
+        package = ("plain", "p")
+        first = ((package, "0.0.1"),)
+        second = ((package, "0.0.2"),)
+        keys = {package: (0, 0, 1)}
+        history = self.state.history
+        self.state.begin_replay()
+        with patch.object(history, "opened", wraps=history.opened) as expand:
+            with patch("history.version_key", side_effect=AssertionError("already decoded")):
+                self.state.replay_scan("a", 0, first, keys)
+                self.post("acceptances", 1, "north", deployment_id="a", advisory_id="A", until=9)
+                self.state.replay_scan("a", 3, first, keys)
+                self.post("changes", 5, "a", criticality=4)
+                keys[package] = (0, 0, 2)
+                self.state.replay_scan("a", 2, iter(second), keys)
+            self.assertEqual(self.read("summary")["risk"], 0)
+            expand.assert_not_called()
+            self.state.finish_replay()
+            self.assertEqual(expand.call_count, 1)
+            self.assertEqual(self.state.exposures["a"], {"A": 3})
+            self.assertEqual(expand.call_count, 1)
+        self.assertEqual(self.state.deployments["a"]["last_scan_day"], 3)
+        self.assertEqual(self.row(as_of=4, known=4)["opened_day"], 0)
+        self.assertEqual(self.row(as_of=4, known=5)["opened_day"], 3)
+        self.assertEqual(self.row()["accepted_until"], 9)
+        # The decoder reused its dictionary. It must not have changed the
+        # installation that still determines current advisory membership.
+        self.post("amendments", 6, "A", ranges=ranges(2))
+        self.assertEqual(self.state.exposures["a"], {})
+        self.scan(7, 2)
+        self.assertEqual(self.row()["opened_day"], 7)
+        self.assertEqual(self.row()["accepted_until"], 9)
 
     def test_repeated_backfills_reuse_coverage_but_stop_at_each_sites_next_scan(self):
         self.post("advisories", 0, **dict(advisory(), ranges=ranges(1, 2)))

@@ -200,6 +200,7 @@ class History:
         self._matches = defaultdict(dict)
         self._installed = {}
         self._inventory = {}
+        self._decoded = None
         self._changes = []
         self._severity = defaultdict(list)
         self._risk = [(0, _Risk())]
@@ -369,17 +370,35 @@ class History:
                 events.append(_Event(event.day, event.scan, event.active,
                                      event.started, event.common, _last_start(events)))
 
-    def _snapshot(self, pairs, packages):
-        # Exact spellings identify an inventory even if recovery has
-        # re-decoded the same scan after a catalog change.
-        item = self._inventory.get(pairs)
+    def begin_replay(self):
+        self._decoded = {}
+
+    def finish_replay(self):
+        self._decoded = None
+        self.all_openings()
+
+    def _snapshot(self, pairs, packages, keys=None):
+        # Recovery often reuses the exact immutable tuple. Only index the
+        # identities of keys retained by _inventory, and clear both together.
+        # Content lookup also handles decoding the same scan a second time.
+        decoded = self._decoded
+        item = decoded.get(id(pairs)) if decoded is not None else None
+        if item is None:
+            item = self._inventory.get(pairs)
         if item is None:
             if len(self._inventory) >= 2048:
+                if decoded is not None:
+                    decoded.clear()
                 self._inventory.clear()
             if packages is None:
                 packages = dict(pairs)
-            keys = {p: version_key(v, p[0]) for p, v in pairs}
+            if keys is None:
+                keys = {p: version_key(v, p[0]) for p, v in pairs}
+            else:
+                keys = keys.copy()
             item = self._inventory[pairs] = _Inventory(packages, keys)
+            if decoded is not None:
+                decoded[id(pairs)] = item
         revision = len(self._changes)
         if item.revision != revision:
             # When few advisories have changed it is cheaper to refresh
@@ -395,10 +414,10 @@ class History:
             item.revision = revision
         return item
 
-    def scan(self, did, day, frontier, pairs, latest, packages):
+    def scan(self, did, day, frontier, pairs, latest, packages, keys=None):
         log = self.by_deployment[did]
         events = log.events
-        item = self._snapshot(pairs, packages)
+        item = self._snapshot(pairs, packages, keys)
         keys, active = item.keys, item.active
         if latest:
             self._installed[did] = keys

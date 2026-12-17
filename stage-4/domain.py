@@ -466,16 +466,24 @@ class Domain:
             packages[package] = version
         self._install(did, body["day"], packages, self.history.intern(packages))
 
-    def replay_scan(self, did, day, pairs):
-        """Replay a validated scan in acceptance order, preserving its exact spellings."""
-        self._install(did, day, None, tuple(pairs))
+    def begin_replay(self):
+        """Start a recovery stream of validated records in acceptance order."""
+        self.history.begin_replay()
+
+    def finish_replay(self):
+        """Prepare the restored fleet for its first live request."""
+        self.history.finish_replay()
+
+    def replay_scan(self, did, day, pairs, keys=None):
+        """Keep exact scanner spellings and optionally reuse decoded semantic keys."""
+        self._install(did, day, None, tuple(pairs), keys)
         if day > self.day:
             self.day = day
 
-    def _install(self, did, day, packages, pairs):
+    def _install(self, did, day, packages, pairs, keys=None):
         dep = self.deployments[did]
         latest = dep["last_scan_day"] is None or day >= dep["last_scan_day"]
-        inventory = self.history.scan(did, day, self.day, pairs, latest, packages)
+        inventory = self.history.scan(did, day, self.day, pairs, latest, packages, keys)
         if latest:
             dep["packages"] = inventory.copy()
             dep["last_scan_day"] = day
