@@ -1,0 +1,246 @@
+# Exposure · stage 3
+
+## Start the service
+
+From this directory, build the image and start the API and dashboard together.
+
+```sh
+docker build -t exposure:stage-3 . && docker run --name exposure-3 -e PORT=8080 -p 127.0.0.1:8080:8080 --cpus=2 --memory=3g exposure:stage-3
+```
+
+In Windows PowerShell use these lines.
+
+```powershell
+docker build -t exposure:stage-3 .
+if ($LASTEXITCODE -eq 0) {
+    docker run --name exposure-3 -e PORT=8080 -p 127.0.0.1:8080:8080 --cpus=2 --memory=3g exposure:stage-3
+}
+```
+
+The image runs as an unprivileged user with Python 3.12 and its standard
+library. The server needs no outbound network. To change the port, change
+`PORT` and the container side of the mapping together. `GET /health` returns
+200 when recovery is complete.
+
+A new database starts without callers. Initialize it with a JSON
+`POST /_test/reset` containing teams, deployments, feed, scanner and ops
+tokens, or use `POST /_test/import` with a complete export as the body.
+These test endpoints are unauthenticated and can replace state or expose
+credential history. Keep the service on a trusted interface and protect
+exports like credentials.
+
+For an empty local instance, a minimal reset body looks like this. Replace
+all four token placeholders with distinct private values before use.
+Reset erases the current fleet and retry history.
+
+```json
+{
+  "teams": [{"team_id": "t1", "token": "<team token>"}],
+  "deployments": [
+    {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3]}
+  ],
+  "feed_token": "<feed token>",
+  "scanner_token": "<scanner token>",
+  "ops_token": "<operations token>"
+}
+```
+
+Open [Fleet overview](http://127.0.0.1:8080/dashboard) and enter the ops
+token. The page uses only its own origin. The five totals cover the fleet.
+The ecosystem filter applies to the first 50 matching exposure rows.
+Use the day button beside the title to choose a historical day. Choose
+**Latest** to resume live reads. Refresh keeps the day, filter and token.
+Expand a package’s **Via** line to see multiple top-level packages.
+An unavailable day leaves the previous view labeled with its original day.
+Lock fleet clears the display and token. Loss of access clears all fleet
+data. The page uses no browser storage.
+
+The dashboard sends ordinary tokens directly as Bearer credentials. When
+the browser would trim or reject a token, it sends the percent-encoded
+UTF-8 bytes with an explicit `X-Exposure-Token-Encoding: percent-utf8`
+header. Without this marker the server treats percent signs literally.
+Pasted line breaks appear as ␍ and ␊ when revealing the token.
+
+## API and state
+
+Use `Authorization: Bearer <token>` on protected routes. Each protected write
+requires an `Idempotency-Key` and a JSON body with a nondecreasing integer
+`day`. After identity, authorization, path and body validation, keys bind to
+a logical caller and survive token rotation. A matching retry replays the
+first response, including stale-time and state refusals. Field order within
+objects is immaterial. Array order, version spelling and explicit versus
+omitted fields distinguish request bodies.
+
+A package is its ecosystem plus its name. Omitted ecosystems default to
+`plain`. The feed can publish releases and advisories, mark exploitation
+and yank a release. For example, a feed request to `POST /yanks` can use
+`{"ecosystem":"heron","package":"libz","version":"2.0","day":9}`.
+The answer uses the original release spelling. Yanks rule out new plans
+for that target while scans can still report it. Ops or the owning team
+can send `{"deployment_id":"d1","from":12,"until":15,"day":10}` to
+`POST /freezes`. Both endpoints of the interval are included.
+
+### Dependencies and scans
+
+A release may name up to ten distinct other packages in its own ecosystem.
+Use `POST /releases` with the feed identity. For example, this client
+requires a version of `parser` from 1.2.0 up to, but excluding, 2.0.0.
+
+```json
+{
+  "day": 3, "ecosystem": "wren", "package": "api", "version": "2.1.0",
+  "requires": [
+    {"package": "parser", "range": {"introduced": "1.2.0", "fixed": "2.0.0"}}
+  ]
+}
+```
+
+Use null for an open bound. Both bound fields are required. New release
+receipts always include `requires`, defaulting to `[]`. A dependency can
+be released later.
+
+Only a scan replaces the installed packages. A scan can report a broken
+installation. The `via` list for each exposure names the top-level packages
+that reach it by following declared edges between installed packages,
+even if a version is incompatible. A top-level package reaches itself.
+An isolated cycle has no roots, so its list is empty.
+
+Ops can request `POST /plans` with `day` and `slots`. Apply each deployment’s
+upgrades together. Submit the entire resulting installation to
+`POST /deployments/{deployment_id}/scans` as the scanner.
+
+### Reading an earlier day
+
+Use `GET /summary?as_of=12`, `GET /deployments/d1?as_of=12` or
+`GET /exposures?ecosystem=wren&limit=50&as_of=12`. Specify an integer
+from zero through the highest accepted day, subject to the stage 2 cutoff
+below. Requests always use current credentials and team access.
+
+For the next page, keep the same day and filters and set `after` to the last
+deployment ID and advisory ID joined by a slash. Without a day, reads use
+the current fleet. New writes on the current day can still change that day.
+
+The history index retains every scan, even scans that close and reopen an
+exposure on the same day. It shares package spellings across scans and
+records affected advisory sets as bit masks. A historical page finds the
+latest scan by binary search and walks back through uninterrupted runs.
+Historical summaries check continuity across each severity’s deadline,
+using publication, exploitation and criticality as of the requested day.
+
+## Persistence and upgrades
+
+Restart the same container with `docker restart exposure-3`. Its database is
+`/state/exposure.sqlite3`. To retain state across container replacements,
+mount a volume at `/state` on the first run. Locally, `python -B server.py`
+uses loopback, port 8080 and the current directory. Override these with
+`EXPOSURE_BIND`, `PORT` and `EXPOSURE_DB`. The image listens on all container
+interfaces. Use one process per database.
+
+The server serializes state changes. It commits each command to SQLite in
+WAL mode with full synchronization before replying. A reset or validated
+import replaces the history in one transaction. Recovery rebuilds the index
+and rechecks stored plans at their original point in time.
+
+To migrate from stage 2 or stage 1, call `GET /_test/export` on the old
+service. Post that JSON to `/_test/import` on the new service with a fresh
+database. Check for HTTP 204 before switching traffic. The archive checksum
+detects corruption and does not authenticate its source.
+
+Releases from both older services have no dependencies. Stage 2 packages
+retain their ecosystems and stage 1 packages use `plain`. Historical reads
+after a stage 2 import start at that export’s highest accepted day. A direct
+stage 1 import retains the full history. Completed requests replay their
+original status and response body, including earlier release schemas.
+Restart and subsequent transfers retain the cutoff and the original replies.
+
+## Scheduling
+
+The planner orders versions within each ecosystem and compares advisory
+ranges using that order. Scans retain the scanner’s spelling. Plans use
+the release spelling and exclude yanked releases and frozen deployments.
+
+The scheduler estimates loss through the next unfrozen maintenance window,
+up to seven days. It considers the risk removed, retained and introduced by
+each destination. Retained exposures keep their deadlines. Exploitation
+counts tenfold. The forecast for a currently unexploited advisory uses one
+plus its likelihood divided by 1,000. When capacity is scarce the ranking
+puts more weight on loss per day. Summary risk always uses exact weights.
+
+For plain packages each installation costs one slot. Otherwise all
+deployments upgrading a package to the same version share one slot.
+For independent packages, bids measure the additional risk removed by a
+destination after accounting for other choices already funded.
+
+With dependencies, the planner checks incoming and outgoing requirements
+on the final versions of all upgraded packages. It can move a client and a
+library together and leave an unrelated broken edge alone. For small
+choice sets it enumerates complete plans. For larger sets it first checks
+the independent choices. If these conflict, it ranks compatible groups
+and accounts for shared destinations. A separate feasibility search checks
+whether remaining capacity could close another exposure, including fixes
+that no single upgrade can start.
+
+Ranking uses bounded search on large sets of alternatives. Future releases,
+independent deployments, exploitation and capacity are unknown. There is no
+guarantee of globally minimal loss. Worst-case dependency search can grow
+exponentially with the number of interacting packages.
+
+## Verification
+
+The standard-library checks use temporary databases, generated fleets and
+loopback servers. Run them from this directory with Python 3.12.
+
+```sh
+python -B -m unittest discover -v
+python -B comparison.py --start 6 --seeds 3
+python -B check_limits.py --weekly
+python -B check_limits.py --weekly --pooled
+python -B check_limits.py --contested
+python -B check_limits.py --linked 1
+python -B check_limits.py --dense --days 180
+python -B check_limits.py --days 180 --pooled
+python -B check_history.py --days 180
+python -B check_history.py --parallel
+python -B test_gauge_scale.py
+```
+
+The comparison applies each plan through scans and sums daily risk on
+matched synthetic quarters. It compares the published starting policy,
+immediate risk reduction and the service. Add `--variants` for preventive
+updates and newest ties. To focus on cases with dependencies, add
+`--scenario clients --scenario cycles --scenario mixed`. Run
+`python -B test_gauge_bundles.py` for an independent one-day comparison
+against exhaustive enumeration on small fleets. These are generated data.
+
+The weekly checks put 300 deployments and 9,000 installations into the same
+window with 3,000 releases and 600 advisories. They cover distinct and
+identical installations, including 180,000 overdue exploited exposures.
+The contested check varies the shared budget from 8 to 150 slots.
+The linked check starts with inconsistent versions around a dependency
+cycle and compares 29 slots with 30. Pass up to 300 deployments to
+`--linked` to exercise shared slots across the fleet. The dense check
+requests 180 full rollouts against unchanged scans with ten requirements
+per release. It then restores and compares the entire archive.
+
+The multi-day planning check verifies import, restart, sampled replies and
+archive equality. The history check compares saved end-of-day responses
+with dated reads in shuffled order, before and after import and restart.
+The longer checks can take several minutes. These checks include application
+and local database work. The last two commands also measure loopback HTTP
+with in-memory SQLite. The parallel check sends batches of 50 historical
+reads with up to 29 roots per exposure. The scale check rotates installed
+versions around a cycle and checks earlier plan receipts after import.
+
+When Playwright and its Chromium headless shell are already available,
+set `PLAYWRIGHT_BROWSERS_PATH` to the browser installation and run these commands.
+
+```sh
+python -B check_dashboard.py
+python -B -m unittest test_gauge_dashboard -v
+```
+
+These optional checks use fresh, isolated browser contexts against a
+temporary loopback instance. They cover token rejection, keyboard access,
+filters, historical navigation, dependency names, exact visible rows,
+refresh, delayed responses, small screens and same-origin requests.
+Browser tools are unnecessary for the image.
