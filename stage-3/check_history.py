@@ -2,7 +2,7 @@
 
 Save the live results before advancing each day. Revisit exactly those reads
 in a permuted order after transfer and restart. No reference server or
-external data is needed. Times exclude HTTP transport.
+external data is needed. Pass --parallel for a separate loopback HTTP probe.
 """
 
 import argparse
@@ -116,10 +116,102 @@ def run(days):
         api.journal.close()
 
 
+def parallel():
+    """Time distinct historical reads with 50 in flight, including HTTP."""
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPConnection
+    from threading import Barrier, Thread
+    from server import Server
+    from test_contract import RESET, advisory, scan
+
+    api = Service(":memory:")
+    serial = 0
+
+    def post(path, token, body):
+        nonlocal serial
+        serial += 1
+        code, _ = api.handle("POST", path, "Bearer " + token, str(serial), encode(body))
+        assert code in (200, 201, 204), (code, path)
+
+    deployments = [dict(RESET["deployments"][0], deployment_id=f"d{i:03}", criticality=2)
+                   for i in range(300)]
+    post("/_test/reset", "ops", dict(RESET, deployments=deployments))
+    post("/releases", "feed", dict(day=0, package="lib", version="1.0.0"))
+    roots = [f"client-{i:02}" + "x" * 40 for i in range(29)]
+    link = dict(package="lib", range=dict(introduced=None, fixed=None))
+    for name in roots:
+        post("/releases", "feed", dict(day=0, package=name, version="1.0.0", requires=[link]))
+    for i in range(600):
+        post("/advisories", "feed", advisory(f"a{i:03}", "lib", 90, (None, "2.0.0")))
+    body = scan(0, *((p, "1.0.0") for p in roots + ["lib"]))
+    for dep in deployments:
+        post(f"/deployments/{dep['deployment_id']}/scans", "scanner", body)
+    post("/deployments/d001/changes", "ops", dict(day=101, criticality=3))
+
+    def read(connection, path):
+        connection.request("GET", path, headers={"Authorization": "Bearer ops"})
+        response = connection.getresponse()
+        data = response.read()
+        assert response.status == 200, (path, response.status)
+        return data
+
+    clients = 50
+    barrier = Barrier(clients, timeout=20)
+
+    def probe(i):
+        connection = connections[i]
+        read(connection, "/health")
+        summary = mode == "summary" or (mode == "mixed" and i % 2)
+        day = i + (50 if mode == "mixed" else 0)
+        path = (f"/summary?as_of={day}" if summary else
+                f"/exposures?limit=500&after=d{i:03}/a120&as_of={day}")
+        barrier.wait()
+        start = perf_counter()
+        data = read(connection, path)
+        return (perf_counter() - start) * 1000, data, summary, day
+
+    with Server(("127.0.0.1", 0), api) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        connections = [HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+                       for _ in range(clients)]
+        try:
+            with ThreadPoolExecutor(max_workers=clients) as pool:
+                for mode in ("summary", "pages", "mixed"):
+                    # Start parsing after the batch so client-side decoding
+                    # does not contend with the service for interpreter time.
+                    batch = list(pool.map(probe, range(clients)))
+                    elapsed = sorted(item[0] for item in batch)
+                    for i, (_, raw, summary, day) in enumerate(batch):
+                        result = json.loads(raw)
+                        if summary:
+                            assert result == dict(day=day, open_exposures=180000, exploited_open=0,
+                                                  overdue=180000 if day > 7 else 0,
+                                                  risk=180000 * 180 * (5 if day > 7 else 1))
+                        else:
+                            assert result["has_more"] and len(result["exposures"]) == 500
+                            for n, row in enumerate(result["exposures"], 121):
+                                assert row["deployment_id"] == f"d{i + n // 600:03}"
+                                assert row["advisory_id"] == f"a{n % 600:03}"
+                                assert row["overdue"] == (day > 7) and row["via"] == roots
+                    print(f"{clients} {mode}, median/max {median(elapsed):.2f}/{max(elapsed):.2f} ms",
+                          flush=True)
+        finally:
+            for connection in connections:
+                connection.close()
+            server.shutdown()
+            worker.join()
+            api.journal.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", default=180, type=int)
+    parser.add_argument("--parallel", action="store_true", help="run three 50-client HTTP batches")
     args = parser.parse_args()
     if not 1 <= args.days <= 180:
         parser.error("days must be in [1, 180]")
-    run(args.days)
+    if args.parallel:
+        parallel()
+    else:
+        run(args.days)

@@ -199,6 +199,8 @@ python -B check_limits.py --contested
 python -B check_limits.py --linked 1
 python -B check_limits.py --days 180 --pooled
 python -B check_history.py --days 180
+python -B check_history.py --parallel
+python -B test_gauge_scale.py
 ```
 
 The comparison applies each plan through scans and sums daily risk on
@@ -220,8 +222,11 @@ cycle and compares 29 slots with 30. Pass up to 300 deployments to
 The multi-day planning check verifies import, restart, sampled replies and
 archive equality. The history check compares saved end-of-day responses
 with dated reads in shuffled order, before and after import and restart.
-The longer checks can take several minutes. Timings include application
-and local database work without HTTP transport.
+The longer checks can take several minutes. These checks include application
+and local database work. The last two commands also measure loopback HTTP
+with in-memory SQLite. The parallel check sends batches of 50 historical
+reads with up to 29 roots per exposure. The scale check rotates installed
+versions around a cycle and checks earlier plan receipts after import.
 
 When Playwright and its Chromium headless shell are already available,
 set `PLAYWRIGHT_BROWSERS_PATH` to the browser installation and run these commands.

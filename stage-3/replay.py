@@ -456,7 +456,6 @@ class Recovery:
         # Fill the entire scan index with one pass through release references.
         # Individual reads mask out advisories not yet published on that day.
         # Only the last scan needs to populate the live indices.
-        batches = {}
         for did, scans in self._ref_history.items():
             log = domain.history.by_deployment[did]
             for i, refs in enumerate(scans):
@@ -464,5 +463,5 @@ class Recovery:
                 for ref in refs:
                     active |= masks[ref]
                 log.masks[i] = active
-            opened = domain.history.opened(log, len(scans), log.masks[-1], batches)
+            opened = domain.history.opened(log, len(scans), log.masks[-1])
             domain.restore_scan(did, domain.deployments[did]["packages"], log.days[-1], opened)

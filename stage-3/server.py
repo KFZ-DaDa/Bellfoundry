@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, unquote
 from domain import Domain, Problem, validate, validate_reset
 from planner import choose
 from replay import PlanReceipt, Recovery, Releases, ScanReceipt
-from storage import Archive, BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1, Journal, encode
+from storage import Archive, BEGIN_STAGE_2, BEGIN_STAGE_3, FROM_STAGE_1, Journal, encode, encode_page
 
 
 WRITERS = {"releases": ("feed",), "yanks": ("feed",), "advisories": ("feed",),
@@ -306,7 +306,8 @@ class Service:
             if raw:
                 raise Problem(422, "validation_failed")
             params = parse_qs(query, keep_blank_values=True)
-            return 200, encode(domain.read(op, ident, caller, params))
+            result = domain.read(op, ident, caller, params)
+            return 200, encode_page(result) if op == "exposures" else encode(result)
         body = parse(raw)
         try:
             reply, command = self.session.execute(op, ident, key, body)

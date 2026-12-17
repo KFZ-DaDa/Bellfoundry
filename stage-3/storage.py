@@ -6,6 +6,8 @@ import hashlib
 import json
 import sqlite3
 import zlib
+from json.encoder import encode_basestring_ascii as quote_json
+from operator import itemgetter
 
 
 _canonical = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -13,6 +15,42 @@ _canonical = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=F
 
 def encode(value):
     return _canonical.encode(value).encode()
+
+
+def encode_page(page):
+    """Reuse encoded roots for advisories on the same installed package."""
+    rows = page["exposures"]
+    if len(rows) < 50:
+        return encode(page)
+    keys = list(map(itemgetter("deployment_id", "ecosystem", "package"), rows))
+    if len(set(keys)) * 3 > len(rows):
+        return encode(page)
+
+    # All rows for this deployment and package share one scan and one
+    # version. Join references to the same encoded tail instead of copying
+    # a potentially long list of roots for every affected advisory.
+    output = [b'{"exposures":[']
+    shared = {}
+    boolean = ("false", "true")
+    start = '{"advisory_id":'
+    for key, row in zip(keys, rows):
+        if key not in shared:
+            did, ecosystem, package = key
+            prefix = ',"deployment_id":' + quote_json(did) + ',"ecosystem":' + quote_json(ecosystem)
+            tail = (',"package":' + quote_json(package)
+                    + ',"version":' + quote_json(row["version"])
+                    + ',"via":' + _canonical.encode(row["via"]) + '}')
+            shared[key] = prefix, tail.encode()
+        prefix, tail = shared[key]
+        output.append((start + quote_json(row["advisory_id"]) + prefix
+                       + ',"exploited":' + boolean[row["exploited"]]
+                       + ',"fix_by":' + str(row["fix_by"])
+                       + ',"opened_day":' + str(row["opened_day"])
+                       + ',"overdue":' + boolean[row["overdue"]]).encode())
+        output.append(tail)
+        start = ',{"advisory_id":'
+    output.append(('],"has_more":' + boolean[page["has_more"]] + '}').encode())
+    return b"".join(output)
 
 
 class Journal:

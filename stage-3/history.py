@@ -68,6 +68,7 @@ class History:
         self._delays = defaultdict(int)
         self._severity = [0] * 7
         self._summaries = {}
+        self._opening_batches = {}
 
     def publish(self, advisory, delay):
         bit = 1 << len(self._ids)
@@ -99,12 +100,15 @@ class History:
         mask = (1 << bisect_right(self._published, day)) - 1
         return mask if ecosystem is None else mask & self._ecosystems[ecosystem]
 
-    def opened(self, log, end, mask, batches=None):
+    def opened(self, log, end, mask):
         """For a run already underway at publication, the publication day wins."""
+        # Advisory positions and publication days are immutable. The same
+        # run start and bit set always expand to the same opening dates.
+        batches = self._opening_batches
         result = {}
         for since, started in log.starts(end, mask):
             key = since, started
-            if batches is not None and key in batches:
+            if key in batches:
                 result.update(batches[key])
                 continue
             group = {}
@@ -113,10 +117,9 @@ class History:
                 started ^= bit
                 i = bit.bit_length() - 1
                 group[self._ids[i]] = max(since, self._published[i])
-            if batches is not None:
-                if len(batches) >= 128:
-                    batches.clear()
-                batches[key] = group
+            if len(batches) >= 128:
+                batches.clear()
+            batches[key] = group
             result.update(group)
         return result
 

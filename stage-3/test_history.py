@@ -61,6 +61,46 @@ class HistoryCase(unittest.TestCase):
         self.api = Service(self.path)
         self.assertEqual(self.get_raw("/_test/export"), data)
 
+    def test_large_pages_are_byte_identical_to_canonical_json(self):
+        roots = [f"client-{i:02}" + "x" * 47 for i in range(27)]
+        for p in roots:
+            self.post("/releases", release(p, "1", requirement("lib")))
+        self.post("/releases", release("lib", "1"))
+        self.post("/releases", release("cycle", "1", requirement("peer")))
+        self.post("/releases", release("peer", "1", requirement("cycle")))
+        for i in range(110):
+            self.post("/advisories", dict(
+                advisory_id=f"A_{i:03}.v:1", package="lib" if i % 3 else "cycle",
+                ecosystem="heron", severity=95 if i % 4 else 12, likelihood=0,
+                day=0, ranges=[dict(introduced=None, fixed=None)]))
+            if i % 7 == 0:
+                self.post(f"/advisories/A_{i:03}.v:1/exploited", {"day": 0}, status=200)
+        day = 10 ** 28
+        for i, did in enumerate(self.names):
+            installed = dict.fromkeys(roots[i:] + ["lib", "cycle", "peer"], "1" + ".0" * i)
+            self.scan(did, day + i, installed)
+        self.post("/deployments/d/changes", {"criticality": 3, "day": day + 25}, "o", 200)
+
+        def canonical():
+            domain = self.api.session.domain
+            return encode(domain.read("exposures", None, ("ops", None), {"limit": ["500"]}))
+
+        target = "/exposures?limit=500"
+        expected = canonical()
+        self.assertEqual(self.get_raw(target), expected)
+        page = json.loads(expected)
+        self.assertTrue(page["has_more"])
+        self.assertEqual(len(page["exposures"]), 500)
+        self.assertEqual(page["exposures"][0]["via"], [])
+        self.assertEqual(page["exposures"][1]["via"], roots)
+        self.scan("d", day + 26, {})
+        self.assertEqual(self.get_raw(target), canonical())
+        past = target + f"&as_of={day + 25}"
+        self.assertEqual(self.get_raw(past), expected)
+        self.transfer()
+        self.assertEqual(self.get_raw(past), expected)
+        self.assertEqual(self.get_raw(target), canonical())
+
     def test_live_snapshots_match_all_past_days_across_transfers(self):
         rng = random.Random(9431157)
         for pkg, dep in [("worker", "codec"), ("api", "codec"), ("codec", "base"),
