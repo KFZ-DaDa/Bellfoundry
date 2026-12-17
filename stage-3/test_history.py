@@ -176,13 +176,19 @@ class HistoryCase(unittest.TestCase):
             import_records([records[0], *tail, *records[3:]], 204 if len(tail) == 2 else 422)
             self.assertEqual(self.get_raw("/_test/export"), original)
 
-        def plan(slots, refs):
+        def plan(slots, refs, day=0, key="p"):
             packed = b"".join(pack(">HH", 0, ref) for ref in refs)
-            return encode(["plan", None, "p", {"day": 0, "slots": slots}, packed.hex()])
+            return encode(["plan", None, key, {"day": day, "slots": slots}, packed.hex()])
 
         for slots, refs in [(1, [1]), (1, [3]), (1, [5]), (2, []), (2, [1, 5])]:
             import_records([*records, plan(slots, refs)], 422)
             self.assertEqual(self.get_raw("/_test/export"), original)
+        # The same empty plan can become illegal when the budget rises
+        # or a fresh scan omits the client that used to block an upgrade.
+        first = [*records, plan(1, [])]
+        import_records([*first, plan(2, [], 1, "q")], 422)
+        import_records([*first, b"Sd 1 00000004 next", plan(1, [], 1, "q")], 422)
+        import_records([*first, plan(1, [], 1, "q")], 204)
         for slots, refs in [(1, []), (2, [1, 3]), (5, [3, 1])]:
             import_records([*records, plan(slots, refs)], 204)
             self.transfer()

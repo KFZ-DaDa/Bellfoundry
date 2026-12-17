@@ -207,6 +207,73 @@ def weekly(identical=False, pooled=False, contested=False):
     api.journal.close()
 
 
+def linked(sites):
+    """A skewed scan in a cycle with a sharp cost boundary at 30 slots.
+
+    Every release in the ring requires its successor at the same rank. A
+    fix needs a rank above *every* installed package. By induction it must
+    move all 30. The fleet can share exactly one destination per package.
+    """
+    api = Service(":memory:")
+    ids = [f"d{i}" for i in range(sites)]
+    names = [f"p-{i:02}" for i in range(30)]
+    reset = dict(teams=[dict(team_id="t", token="team")],
+                 deployments=[dict(deployment_id=d, team_id="t", windows=[0, 1], criticality=4)
+                              for d in ids], feed_token="f", ops_token="o", scanner_token="s")
+    assert api.handle("POST", "/_test/reset", raw=encode(reset))[0] == 204
+
+    def write(path, body, role="f", remember=False):
+        key = str(len(api.session.archive.records))
+        result, data = api.handle("POST", path, "Bearer " + role, key, encode(body))
+        assert result in (200, 201), path
+        return data
+
+    for j, name in enumerate(names):
+        for r in range(100):
+            requirement = dict(package=names[(j + 1) % 30],
+                               range=dict(introduced=f"1.{r}.0", fixed=f"1.{r+1}.0"))
+            write("/releases", dict(day=0, ecosystem="wren", package=name,
+                                    version=f"1.{r}.0", requires=[requirement]))
+        write("/advisories", dict(day=0, ecosystem="wren", package=name, advisory_id=f"risk{j}",
+                                  severity=100, likelihood=0, ranges=[dict(introduced=None, fixed="1.33.0")]))
+    current = {}
+    for i, did in enumerate(ids):
+        ranks = [((i+1) * 17 + (j+1) * 7 + i*j) % 33 for j in range(30)]
+        current[did] = dict(zip(names, ranks))
+        _scan(write, 0, did, {p: f"1.{r}.0" for p, r in current[did].items()}, ecosystem="wren")
+
+    for day, slots in enumerate((29, 30)):
+        start = perf_counter()
+        data = write("/plans", {"day": day, "slots": slots}, "o")
+        elapsed = perf_counter() - start
+        jobs = json.loads(data)["plan"]["upgrades"]
+        after = {d: installed.copy() for d, installed in current.items()}
+        changed = set()
+        for u in jobs:
+            did, p = u["deployment_id"], u["package"]
+            rank = int(u["version"].split(".")[1])
+            assert u["ecosystem"] == "wren" and u["version"] == f"1.{rank}.0"
+            assert current[did][p] < rank < 100 and (did, p) not in changed
+            changed.add((did, p))
+            after[did][p] = rank
+        assert len({(u["package"], u["version"]) for u in jobs}) <= slots
+        for did, installed in after.items():
+            for j, p in enumerate(names):
+                q = names[(j + 1) % 30]
+                if (did, p) in changed or (did, q) in changed:
+                    assert installed[p] == installed[q]
+        fixed = sum(r >= 33 for installed in after.values() for r in installed.values())
+        assert fixed == (0 if slots == 29 else sites * 30)
+        print(f"Cycle, {sites} deployments, {slots} slots, {fixed} closed, plan {elapsed:.3f} s", flush=True)
+    status, archive = api.handle("GET", "/_test/export")
+    assert status == 200
+    start = perf_counter()
+    assert api.handle("POST", "/_test/import", raw=archive) == (204, b"")
+    print(f"Cycle import {perf_counter() - start:.3f} s", flush=True)
+    assert api.handle("GET", "/_test/export") == (200, archive)
+    api.journal.close()
+
+
 def _scan(write, day, did, packages, remember=False, ecosystem="plain"):
     body = {"day": day, "packages": [{"ecosystem": ecosystem, "package": p, "version": v}
                                      for p, v in packages.items()]}
@@ -219,10 +286,15 @@ if __name__ == "__main__":
     parser.add_argument("--weekly", action="store_true", help="run the simultaneous-window stress case")
     parser.add_argument("--pooled", action="store_true", help="share slots across installations")
     parser.add_argument("--contested", action="store_true", help="vary shared capacity from 8 to 150")
+    parser.add_argument("--linked", type=int, metavar="SITES", help="probe a 30-package cycle on 1–300 deployments")
     args = parser.parse_args()
     if not 1 <= args.days <= 180:
         parser.error("days must be in [1, 180]")
-    if args.contested:
+    if args.linked is not None:
+        if not 1 <= args.linked <= 300:
+            parser.error("linked site count must be in [1, 300]")
+        linked(args.linked)
+    elif args.contested:
         weekly(pooled=True, contested=True)
     elif args.weekly:
         weekly(pooled=args.pooled)

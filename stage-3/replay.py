@@ -368,7 +368,7 @@ class Recovery:
                     forbidden.update(self._ordered[groups[ref]][self._target[ref] - 1:])
                 by_selection[selection] = selected, forbidden
             rules.append(by_selection[selection])
-        return plain + len(shared), shared, rules
+        return plain + len(shared), shared, rules, {}
 
     def _check_dependencies(self, installed, selected):
         # A plan need only repair edges incident to an upgraded package.
@@ -396,14 +396,14 @@ class Recovery:
             if len(packed) % 4 or packed.hex() != targets:
                 raise ValueError("bad plan encoding")
 
-        # Reuse the conditions, never a prior verdict. Windows, freezes,
-        # actual installations and the slot limit are checked on every day.
+        # Windows, freezes, actual installations and the slot limit are
+        # checked on every day. A catalog revision drops all compiled rules.
         self._coverage()
         if packed not in self._plan_rules:
             if len(self._plan_rules) >= 4:
                 self._plan_rules.clear()
             self._plan_rules[packed] = self._compile_plan(packed)
-        used, shared, rules = self._plan_rules[packed]
+        used, shared, rules, exhausted = self._plan_rules[packed]
         if used > slots:
             raise ValueError("slot limit exceeded")
         domain = self.domain
@@ -427,12 +427,22 @@ class Recovery:
                 raise ValueError("unused slot")
             # A newer fix may require a simultaneous move by other packages.
             # Preserve every existing upgrade and charge shared targets once.
+            # With this exact catalog and plan (including all paid slots),
+            # an identical installation and fixed local selection that had
+            # no extension cannot gain one when capacity only decreases.
+            signature = self._ref_history[did][-1], tuple(selected.values())
+            spare = slots - used
+            if exhausted.get(signature, -1) >= spare:
+                continue
             if feasibility is None:
                 paid = [(self.book.names[r], self.book.versions[r]) for r in shared]
                 feasibility = Feasibility(domain, paid)
             fixed = {self.book.names[r]: self.book.versions[r] for r in selected.values()}
-            if feasibility.can_add(did, fixed, slots - used):
+            if feasibility.can_add(did, fixed, spare):
                 raise ValueError("unused capacity")
+            if len(exhausted) >= 2048:
+                exhausted.clear()
+            exhausted[signature] = spare
         return packed
 
     def finish(self):
