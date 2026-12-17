@@ -395,17 +395,21 @@ class Domain:
             raise ValueError("deployment already scanned")
         dep["packages"] = packages.copy()
         dep["last_scan_day"] = last_scan_day
+        version_matches = {}
         for package, version in packages.items():
             key = version_key(version, package[0])
             self._installed.setdefault(package, {})[did] = key
-            self._matches.setdefault(package, {}).setdefault(key, set())
+            version_matches[package] = self._matches.setdefault(package, {}).setdefault(key, set())
 
         # Reverse history already found every match. Share those IDs by version,
         # but account for each deployment's own uninterrupted opening dates.
+        self.exposures[did] = opened.copy()
         for aid, day in opened.items():
-            package = package_id(self.advisories[aid])
-            self._matches[package][self._installed[package][did]].add(aid)
-            self._open(did, aid, day)
+            advisory = self.advisories[aid]
+            eco = advisory["ecosystem"]
+            version_matches[eco, advisory["package"]].add(aid)
+            self._by_ecosystem[eco][did].add(aid)
+            self._adjust(aid, day, dep["criticality"], 1)
 
     def _matching(self, package, version):
         if version is None:

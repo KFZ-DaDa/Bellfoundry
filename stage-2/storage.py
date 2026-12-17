@@ -49,7 +49,11 @@ class Journal:
         self.db.close()
 
 
-_FORMAT = "exposure/1"
+_LEGACY = "exposure/1"
+_FORMAT = "exposure/2"
+# Everything before this record (except the reset) was answered by stage 1.
+# It lives inside the checksummed stream so repeated exports retain the cutoff.
+BEGIN_STAGE_2 = b"!2"
 _BLOCK = 256 * 1024
 
 
@@ -76,8 +80,8 @@ class Archive:
             del self._tail[:_BLOCK]
 
     @staticmethod
-    def _digest(blocks):
-        digest = hashlib.sha256(_FORMAT.encode())
+    def _digest(blocks, format_name=_FORMAT):
+        digest = hashlib.sha256(format_name.encode())
         for block in blocks:
             digest.update(b"\n")
             digest.update(block.encode("ascii"))
@@ -103,6 +107,8 @@ class Archive:
             if len(tail) < _BLOCK:
                 archive._blocks.pop()
                 archive._tail.extend(tail)
+        if doc["format"] == _LEGACY and archive.records:
+            archive.append(BEGIN_STAGE_2)
         return archive
 
     @classmethod
@@ -110,12 +116,12 @@ class Archive:
         # The checksum detects corruption. The service also validates every
         # record and reconstructs a fresh domain before swapping live state.
         if (type(doc) is not dict or doc.keys() != {"format", "blocks", "sha256"}
-                or doc["format"] != _FORMAT or type(doc["blocks"]) is not list):
+                or doc["format"] not in (_LEGACY, _FORMAT) or type(doc["blocks"]) is not list):
             raise ValueError("invalid archive")
         blocks = doc["blocks"]
         if any(type(s) is not str or len(s) > 2 * _BLOCK for s in blocks):
             raise ValueError("invalid block")
-        if doc["sha256"] != cls._digest(blocks):
+        if doc["sha256"] != cls._digest(blocks, doc["format"]):
             raise ValueError("checksum")
         partial = bytearray()
         for index, block in enumerate(blocks):

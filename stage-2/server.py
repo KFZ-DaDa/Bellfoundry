@@ -7,28 +7,30 @@ import re
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 from domain import Domain, Problem, validate, validate_reset
 from planner import choose
 from replay import PlanReceipt, Recovery, Releases, ScanReceipt
-from storage import Archive, Journal, encode
+from storage import Archive, BEGIN_STAGE_2, Journal, encode
 
 
-# Every mutation has exactly one logical caller, including after a rotation.
-WRITER = {"releases": "feed", "advisories": "feed", "exploited": "feed",
-          "scans": "scanner", "changes": "ops", "tokens": "ops", "plans": "ops"}
+WRITERS = {"releases": ("feed",), "yanks": ("feed",), "advisories": ("feed",),
+           "exploited": ("feed",), "scans": ("scanner",), "changes": ("ops",),
+           "tokens": ("ops",), "plans": ("ops",), "freezes": ("ops", "team")}
 READERS = {"summary": ("ops",), "advisory": ("ops",),
            "deployment": ("ops", "team"), "exposures": ("ops", "team")}
 WITH_ID = {"deployment", "advisory", "exploited", "scans", "changes"}
+_DASHBOARD = Path(__file__).with_name("dashboard.html")
 
 
 def route(method, path):
     parts = path.split("/")
     if len(parts) == 2 and parts[0] == "":
         name = parts[1]
-        if ((method == "POST" and name in ("releases", "advisories", "tokens", "plans"))
-                or (method == "GET" and name in ("summary", "exposures"))):
+        if name not in WITH_ID and ((method == "POST" and name in WRITERS)
+                                    or (method == "GET" and name in READERS)):
             return name, None
     if parts[0] == "" and len(parts) in (3, 4) and parts[2]:
         group, ident = parts[1], unquote(parts[2])
@@ -76,28 +78,56 @@ def valid_key(key):
     return type(key) is str and key.strip(" \t") == key and _header.fullmatch(key) is not None
 
 
+def _writer(op, ident):
+    # Freezes have no ID in the path. In the journal their identifier is
+    # the requesting team (None for ops), even for a refused request.
+    if op == "freezes" and ident is not None:
+        return "team", ident
+    return WRITERS[op][0], None
+
+
+def _legacy_result(result):
+    """Project a freshly reconstructed receipt back to its original wire schema."""
+    for label in ("release", "advisory"):
+        if label in result:
+            del result[label]["ecosystem"]
+    for item in result.get("deployment", {}).get("packages", ()):
+        del item["ecosystem"]
+
+
 class Session:
     """A reset plus the ordered commands needed to reproduce all replies."""
 
     def __init__(self, reset=None):
         self.domain = None
-        self.replies = {role: {} for role in set(WRITER.values())}
-        self.book = Releases()
+        self.replies = {(role, None): {} for role in ("feed", "scanner", "ops")}
+        deployments = reset["deployments"] if reset is not None else ()
+        self.book = Releases(d["deployment_id"] for d in deployments)
         self.archive = Archive()
         if reset is not None:
             self.archive.append(encode(reset))
+            self.archive.append(BEGIN_STAGE_2)
+            for team in reset["teams"]:
+                self.replies["team", team["team_id"]] = {}
             self.domain = Domain(reset)
 
     def execute(self, op, ident, key, body, *, recovery=None, targets=None):
         validate(op, body)
+        legacy = recovery is not None and recovery.legacy
+        if legacy and (op in ("freezes", "yanks") or "ecosystem" in body
+                       or (op == "scans" and any("ecosystem" in p for p in body["packages"]))):
+            raise ValueError("stage 2 request in stage 1 history")
         if not valid_key(key):
             raise Problem(422, "validation_failed")
-        receipts = self.replies[WRITER[op]]
+        caller = _writer(op, ident)
+        if caller not in self.replies:
+            raise ValueError("unknown principal")
+        receipts = self.replies[caller]
         previous = receipts.get(key)
         if previous is not None:
             saved, receipt = previous
             if isinstance(receipt, ScanReceipt):
-                if not recovery and op == "scans" and self.book.scan(ident, key, body) == saved:
+                if not recovery and op == "scans" and self.book.matches(saved, ident, body):
                     return receipt.response(ident, body), None
                 raise Problem(409, "idempotency_key_reuse")
             if recovery or saved != encode((op, ident, key, body)):
@@ -120,8 +150,11 @@ class Session:
             if recovery and op == "changes":
                 recovery.complete_change(result["deployment"])
             if recovery and op == "plans":
-                receipts[key] = encode((op, ident, key, body)), PlanReceipt(targets)
+                packed = result["plan"]["upgrades"]
+                receipts[key] = encode((op, ident, key, body)), PlanReceipt(packed, legacy)
                 return None, encode(("plan", None, key, body, targets))
+            if legacy:
+                _legacy_result(result)
             reply = status, encode(result)
         except Problem as exc:
             reply = failure(exc)
@@ -130,9 +163,12 @@ class Session:
             receipts[key] = command, ScanReceipt(self.domain.deployments[ident])
         else:
             command = encode((op, ident, key, body))
-            receipts[key] = command, reply
             if op == "plans" and reply[0] == 201:
-                command = self.book.plan(key, body, result["plan"]["upgrades"])
+                packed = self.book.plan(result["plan"]["upgrades"])
+                receipts[key] = command, PlanReceipt(packed, False)
+                command = encode(("plan", None, key, body, packed.hex()))
+            else:
+                receipts[key] = command, reply
         if not recovery:
             self.archive.append(command)
         return reply, command
@@ -148,14 +184,22 @@ class Session:
         session = cls(reset)
         if session.archive.records[0] != first:
             raise ValueError("noncanonical reset")
-        if archive is not None:
+        if archive is None:
+            # Rebuild exactly the original command stream, including the
+            # location of its stage boundary, on a journal restart.
+            session.archive = Archive()
+            session.archive.append(first)
+        else:
             session.archive = archive
         recovery = Recovery(session)
-        scans = session.replies["scanner"]
+        scans = session.replies["scanner", None]
         deployments = {did.encode(): did for did in session.domain.deployments}
         for record in records:
             if archive is None:
                 session.archive.append(record)
+            if record == BEGIN_STAGE_2:
+                recovery.upgrade()
+                continue
             if record.startswith(b"S"):
                 name, raw_day, refs, raw_key = record.split(b" ", 3)
                 ident, key = deployments.get(name[1:]), raw_key.decode("latin1")
@@ -172,13 +216,15 @@ class Session:
                 if op != "plan":
                     raise ValueError("bad command")
                 op, targets = "plans", event[4]
-            if type(op) is not str or op not in WRITER:
+            if type(op) is not str or op not in WRITERS:
                 raise ValueError("unknown operation")
+            if ident is not None and type(ident) is not str:
+                raise ValueError("invalid id")
             if op in WITH_ID:
-                if type(ident) is not str:
+                if ident is None:
                     raise ValueError("missing id")
-                session.domain.check_path(op, ident, (WRITER[op], None))
-            elif ident is not None:
+                session.domain.check_path(op, ident, _writer(op, ident))
+            elif op != "freezes" and ident is not None:
                 raise ValueError("unexpected id")
             _, command = session.execute(op, ident, key, body, recovery=recovery, targets=targets)
             if command != record:
@@ -204,6 +250,10 @@ class Service:
         try:
             if (method, path) == ("GET", "/health"):
                 return 200, b'{"status":"ok"}'
+            if (method, path) == ("GET", "/dashboard"):
+                if raw:
+                    raise Problem(422, "validation_failed")
+                return 200, _DASHBOARD.read_bytes()
             if method == "POST" and path in ("/_test/reset", "/_test/import"):
                 body = parse(raw)
                 if path == "/_test/reset":
@@ -218,7 +268,8 @@ class Service:
                 # A long import can be checked while the current state is in
                 # use. Only a fully reconstructed replacement gets published.
                 with self.lock:
-                    self.journal.replace(raw if path == "/_test/import" else candidate.archive.export())
+                    # A legacy import now includes a durable stage boundary.
+                    self.journal.replace(candidate.archive.export())
                     self.session = candidate
                 return 204, b""
             with self.lock:
@@ -239,10 +290,12 @@ class Service:
         if caller is None:
             raise Problem(401, "unauthenticated")
         op, ident = route(method, path)
-        if caller[0] not in READERS.get(op, (WRITER.get(op),)):
+        if caller[0] not in READERS.get(op, WRITERS.get(op)):
             raise Problem(403, "forbidden")
         if ident is not None:
             domain.check_path(op, ident, caller)
+        if op == "freezes":
+            ident = caller[1]
         if method == "GET":
             if raw:
                 raise Problem(422, "validation_failed")
@@ -348,7 +401,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.send_response(status)
         if status != 204:
-            self.send_header("Content-Type", "application/json")
+            html = status == 200 and self.command == "GET" and self.path.partition("?")[0] == "/dashboard"
+            self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:
