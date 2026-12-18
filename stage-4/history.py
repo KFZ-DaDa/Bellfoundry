@@ -26,6 +26,7 @@ class _Inventory:
     revision: int = -1
     active: int = 0
     window: tuple | None = None
+    late_scan: "_Scan | None" = None
 
 
 @dataclass(slots=True)
@@ -108,7 +109,10 @@ class DeploymentHistory:
             start = len(self.events)
             if self.events and self.events[-1].day >= frontier - LATE_DAYS:
                 start = bisect_left(self.events, frontier - LATE_DAYS, key=_day)
-            self._saved.append((frontier, start, self.events[start:]))
+                suffix = self.events[start:]
+            else:
+                suffix = ()
+            self._saved.append((frontier, start, suffix))
 
     def view(self, day, known):
         events = self.events
@@ -200,7 +204,9 @@ class History:
         self._matches = defaultdict(dict)
         self._installed = {}
         self._inventory = {}
+        self._decoded = {}
         self._changes = []
+        self._late_offsets = [None] * LATE_DAYS
         self._severity = defaultdict(list)
         self._risk = [(0, _Risk())]
         self._flags = {}
@@ -338,22 +344,33 @@ class History:
         """
         log.remember(frontier)
         events = log.events
-        index = len(events)
+        # A fleet-wide delay often leaves each site's scans in order.
+        # Only detach a suffix when that site actually has later events.
+        following = None
         if events and events[-1].day > day:
             index = bisect_right(events, day, key=_day)
-        stop = index
-        while stop < len(events) and events[stop].scan.day != events[stop].day:
-            stop += 1
-        following = events[stop] if stop < len(events) else None
-        limit = following.scan.first if following else len(self._changes)
-        first = bisect_right(self._changes, day, key=_day)
-        active, transitions = self._rewind(item, first)
+            stop = index
+            while stop < len(events) and events[stop].scan.day != events[stop].day:
+                stop += 1
+            if stop < len(events):
+                following = events[stop]
+                tail = events[stop + 1:]
+            del events[index:]
 
-        tail = events[stop + 1:]
-        del events[index:]
-        _record(events, day, active, _Scan(day, pairs, first))
+        # Once a date is late, the feed can no longer add a revision to
+        # that day. Even an unchanged match needs the original revision
+        # count in case an earlier scan is inserted with different packages.
+        scan = item.late_scan
+        if scan is None or scan.day != day:
+            slot = day % LATE_DAYS
+            offset = self._late_offsets[slot]
+            if offset is None or offset[0] != day:
+                offset = self._late_offsets[slot] = day, bisect_right(self._changes, day, key=_day)
+            scan = item.late_scan = _Scan(day, pairs, offset[1])
+        active, transitions = self._rewind(item, scan.first)
+        _record(events, day, active, scan)
         for i, mask in transitions:
-            if i >= limit:
+            if following is not None and i >= following.scan.first:
                 break
             _record(events, self._changes[i].day, mask)
         if following is not None:
@@ -370,12 +387,16 @@ class History:
                                      event.started, event.common, _last_start(events)))
 
     def _snapshot(self, pairs, packages, keys=None):
-        # Exact spellings identify an inventory even if recovery has
-        # re-decoded the same scan after a catalog change.
-        item = self._inventory.get(pairs)
+        # Recovery can pass the same immutable tuple many times. Index
+        # only identities of tuples retained as keys by _inventory. Fall
+        # back to exact spellings if a scan has been decoded again.
+        item = self._decoded.get(id(pairs)) if packages is None else None
+        if item is None:
+            item = self._inventory.get(pairs)
         if item is None:
             if len(self._inventory) >= 2048:
                 self._inventory.clear()
+                self._decoded.clear()
             if packages is None:
                 packages = dict(pairs)
             if keys is None:
@@ -383,6 +404,7 @@ class History:
             else:
                 keys = keys.copy()
             item = self._inventory[pairs] = _Inventory(packages, keys)
+            self._decoded[id(pairs)] = item
         revision = len(self._changes)
         if item.revision != revision:
             # When few advisories have changed it is cheaper to refresh

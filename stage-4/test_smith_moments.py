@@ -125,6 +125,46 @@ class Moments(Checks):
         self.scan(3, 1)
         self.assertEqual(self.row()["opened_day"], 4)
 
+    def test_forward_late_scan_keeps_its_feed_position_on_an_earlier_correction(self):
+        self.post("advisories", 0, **dict(advisory(), ranges=ranges(1, 2)))
+        self.scan(0, 1)
+        # The feed interrupts v2 only. Neither deployment has a local
+        # event on day 6 when its late day-4 scan arrives.
+        self.post("amendments", 6, "A", ranges=ranges(1))
+        self.post("amendments", 6, "A", ranges=ranges(1, 2))
+        self.post("changes", 8, "a", criticality=3)
+        first = ((("plain", "p"), "0.0.1"),)
+        for did in ("a", "b"):
+            self.state.replay_scan(did, 4, first)
+        self.assertEqual([self.state.exposures[d]["A"] for d in ("a", "b")], [0, 4])
+        self.assertEqual(self.read("summary", as_of=7, known=7)["open_exposures"], 1)
+
+        # A later correction puts v2 on both sites, but only until day 4.
+        # Applying the day-6 interruption to it would reopen both too late.
+        self.post("changes", 9, "a", criticality=2)
+        second = ((("plain", "p"), "0.0.2"),)
+        for did in ("a", "b"):
+            self.state.replay_scan(did, 2, second)
+        self.assertEqual([self.state.exposures[d]["A"] for d in ("a", "b")], [0, 2])
+        self.assertEqual(self.row(deployment_id="b", as_of=7, known=8)["opened_day"], 4)
+        self.assertEqual(self.row(deployment_id="b", as_of=7, known=9)["opened_day"], 2)
+        self.assertEqual(self.row(deployment_id="b", as_of=3)["version"], "0.0.2")
+        self.assertEqual(self.row(deployment_id="b", as_of=4)["version"], "0.0.1")
+
+    def test_late_dates_fourteen_days_apart_use_different_feed_positions(self):
+        self.post("advisories", 0, **dict(advisory(), ranges=ranges(1)))
+        self.post("changes", 2, "b", criticality=2)
+        first = ((("plain", "p"), "0.0.1"),)
+        self.state.replay_scan("a", 0, first)
+        self.post("amendments", 4, "A", ranges=ranges(2))
+        self.post("amendments", 8, "A", ranges=ranges(1))
+        self.post("changes", 28, "b", criticality=3)
+        self.state.replay_scan("b", 14, first)
+        self.assertEqual(self.read("summary", as_of=13)["open_exposures"], 1)
+        self.assertEqual(self.read("summary", as_of=14, known=27)["open_exposures"], 1)
+        self.assertEqual(self.row(deployment_id="b", as_of=14, known=28)["opened_day"], 14)
+        self.assertEqual([self.state.exposures[d]["A"] for d in ("a", "b")], [8, 14])
+
     def test_replay_reuses_decoded_keys_and_expands_openings_on_first_access(self):
         self.post("advisories", 0, **dict(advisory(severity=90), ranges=ranges(1)))
         package = ("plain", "p")
