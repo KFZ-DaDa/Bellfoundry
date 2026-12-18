@@ -466,14 +466,6 @@ class Domain:
             packages[package] = version
         self._install(did, body["day"], packages, self.history.intern(packages))
 
-    def begin_replay(self):
-        """Start a recovery stream of validated records in acceptance order."""
-        self.history.begin_replay()
-
-    def finish_replay(self):
-        """Prepare the restored fleet for its first live request."""
-        self.history.finish_replay()
-
     def replay_scan(self, did, day, pairs, keys=None):
         """Keep exact scanner spellings and optionally reuse decoded semantic keys."""
         self._install(did, day, None, tuple(pairs), keys)

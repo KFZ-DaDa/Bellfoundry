@@ -125,14 +125,13 @@ class Moments(Checks):
         self.scan(3, 1)
         self.assertEqual(self.row()["opened_day"], 4)
 
-    def test_replay_can_reuse_decoded_keys_and_expand_openings_once(self):
+    def test_replay_reuses_decoded_keys_and_expands_openings_on_first_access(self):
         self.post("advisories", 0, **dict(advisory(severity=90), ranges=ranges(1)))
         package = ("plain", "p")
         first = ((package, "0.0.1"),)
         second = ((package, "0.0.2"),)
         keys = {package: (0, 0, 1)}
         history = self.state.history
-        self.state.begin_replay()
         with patch.object(history, "opened", wraps=history.opened) as expand:
             with patch("history.version_key", side_effect=AssertionError("already decoded")):
                 self.state.replay_scan("a", 0, first, keys)
@@ -143,7 +142,7 @@ class Moments(Checks):
                 self.state.replay_scan("a", 2, iter(second), keys)
             self.assertEqual(self.read("summary")["risk"], 0)
             expand.assert_not_called()
-            self.state.finish_replay()
+            self.assertEqual(self.state.exposures["a"], {"A": 3})
             self.assertEqual(expand.call_count, 1)
             self.assertEqual(self.state.exposures["a"], {"A": 3})
             self.assertEqual(expand.call_count, 1)
