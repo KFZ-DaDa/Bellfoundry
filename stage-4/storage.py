@@ -67,12 +67,22 @@ class Journal:
         self.db.execute("PRAGMA wal_autocheckpoint=8192")
         self.db.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, record BLOB NOT NULL)")
 
-    def records(self):
+    def load(self):
+        """Reuse the verified blocks of an import before appending its tail."""
+        archive = Archive()
         for (record,) in self.db.execute("SELECT record FROM events ORDER BY seq"):
             if record.startswith(b"@"):
-                yield from Archive.unpack(json.loads(record[1:]))
+                wire = record[1:]
+                document = json.loads(wire)
+                if archive.records or document["format"] != _FORMAT:
+                    raise ValueError("invalid journal snapshot")
+                archive = Archive.read(document, wire)
             else:
-                yield record
+                archive.append(record)
+        return archive
+
+    def records(self):
+        return iter(self.load().records)
 
     def append(self, record):
         with self.db:
@@ -149,7 +159,7 @@ class Archive:
         return self._export
 
     @classmethod
-    def read(cls, doc):
+    def read(cls, doc, wire=None):
         archive = cls()
         archive.records = list(cls.unpack(doc))
         # The complete blocks were already checked. Preserve them instead
@@ -162,6 +172,10 @@ class Archive:
                 archive._tail.extend(tail)
         if archive.records and doc["format"] != _FORMAT:
             archive.append(_UPGRADES[doc["format"]])
+        elif doc["format"] == _FORMAT and wire is not None:
+            # Preserve the JSON that was parsed and checked. append()
+            # invalidates this cache, just as for a freshly exported file.
+            archive._export = bytes(wire)
         return archive
 
     @classmethod
@@ -185,10 +199,14 @@ class Archive:
                 raw = stream.decompress(packed, _BLOCK + 1)
             except (zlib.error, binascii.Error) as exc:
                 raise ValueError("invalid compressed block") from exc
+            # validate=True checks the alphabet and padding syntax. Only
+            # the last quantum can have ambiguous unused bits.
+            remainder = len(packed) % 3
             if (not stream.eof or stream.unused_data or stream.unconsumed_tail
                     or not 0 < len(raw) <= _BLOCK
                     or (index < len(blocks) - 1 and len(raw) != _BLOCK)
-                    or base64.b64encode(packed).decode("ascii") != block):
+                    or len(block) != 4 * ((len(packed) + 2) // 3)
+                    or (remainder and base64.b64encode(packed[-remainder:]).decode("ascii") != block[-4:])):
                 raise ValueError("invalid block boundary")
             parts = raw.split(b"\n")
             partial.extend(parts[0])

@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import random
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, process_time
 
 from server import Service
 from storage import encode
@@ -97,15 +97,17 @@ def run(days, pooled=False):
     with TemporaryDirectory() as directory:
         path = str(Path(directory) / "recovered.sqlite3")
         recovered = Service(path)
-        start = perf_counter()
+        start, cpu = perf_counter(), process_time()
         status, _ = recovered.handle("POST", "/_test/import", raw=archive)
-        print("Import %.3f s" % (perf_counter() - start), flush=True)
+        print("Import %.3f s wall, %.3f s CPU" %
+              (perf_counter() - start, process_time() - cpu), flush=True)
         assert status == 204
         for attempt in range(2):
             if attempt:
-                start = perf_counter()
+                start, cpu = perf_counter(), process_time()
                 recovered = Service(path)
-                print("Restart %.3f s" % (perf_counter() - start), flush=True)
+                print("Restart %.3f s wall, %.3f s CPU" %
+                      (perf_counter() - start, process_time() - cpu), flush=True)
             assert recovered.handle("GET", "/summary", "Bearer o") == summary
             assert recovered.handle("GET", "/exposures?limit=500", "Bearer o") == page
             for args, expected in receipts:

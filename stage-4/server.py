@@ -75,12 +75,12 @@ def parse(raw):
         raise Problem(422, "validation_failed") from exc
 
 
-_header = re.compile(r"[\t\x20-\x7e\x80-\xff]{1,200}")
+_header = re.compile(r"(?![ \t])[\t\x20-\x7e\x80-\xff]{1,200}(?<![ \t])")
 _encoded_token = re.compile(r"(?:[\x21-\x24\x26-\x7e]|%[0-9A-Fa-f]{2})+")
 
 
 def valid_key(key):
-    return type(key) is str and key.strip(" \t") == key and _header.fullmatch(key) is not None
+    return type(key) is str and _header.fullmatch(key) is not None
 
 
 def _writer(op, ident):
@@ -158,6 +158,13 @@ class Session:
             if op == "scans" and (body["day"] < self.domain.known_floor or
                                   (recovery and recovery.stage < 4 and body["day"] < self.domain.day)):
                 raise Problem(409, "stale_time")
+            if recovery:
+                if op in ("advisories", "withdrawal") or (op == "amendments" and "ranges" in body):
+                    recovery.flush()
+                elif op in ("changes", "scans"):
+                    recovery.flush(ident)
+                elif op == "acceptances":
+                    recovery.flush(body["deployment_id"])
             policy = choose
             if recovery and op == "plans":
                 def policy(domain, day, slots):
@@ -165,12 +172,21 @@ class Session:
             status, result = self.domain.apply(op, ident, body, policy)
             if op == "releases":
                 self.book.add(body)
-            if recovery and op == "changes":
-                recovery.receipts.pop(ident, None)
+            if recovery:
+                if op == "changes":
+                    recovery.receipts.pop(ident, None)
+                elif op in ("releases", "yanks", "advisories", "withdrawal") or (
+                        op == "amendments" and "ranges" in body):
+                    recovery.invalidate_catalog(op, ident, body)
             if recovery and op == "plans":
                 packed = result["plan"]["upgrades"]
                 receipts[key] = encode((op, ident, key, body)), PlanReceipt(packed, legacy)
-                return None, encode(("plan", None, key, body, targets))
+                if legacy:
+                    return None, encode(("plan", None, key, body, targets))
+                # plan() checked the last field as canonical lowercase hex.
+                # It can be much larger than the remainder of the command.
+                prefix = encode(("plan", None, key, body))
+                return None, prefix[:-1] + b',"' + targets.encode("ascii") + b'"]'
             if recovery and recovery.stage < 4 and "advisory" in result:
                 del result["advisory"]["amended_day"], result["advisory"]["withdrawn_day"]
             if recovery and recovery.stage < 3 and op == "releases":
@@ -196,6 +212,11 @@ class Session:
         return reply, command
 
     @classmethod
+    def recover(cls, journal):
+        archive = journal.load()
+        return cls.restore(archive.records, archive)
+
+    @classmethod
     def restore(cls, records, archive=None):
         records = iter(records)
         first = next(records, None)
@@ -216,23 +237,23 @@ class Session:
         recovery = Recovery(session)
         scans = session.replies["scanner", None]
         deployments = {b"S" + did.encode(): did for did in session.domain.deployments}
+        valid_header = _header.fullmatch
         for record in records:
             if archive is None:
                 session.archive.append(record)
             if record.startswith(b"S"):
                 name, raw_day, refs, raw_key = record.split(b" ", 3)
                 ident, key = deployments.get(name), raw_key.decode("latin1")
-                # ASCII alphanumerics need only the length check. Use the
-                # full header grammar for punctuation and embedded whitespace.
-                simple = len(raw_key) <= 200 and raw_key.isalnum()
-                if ident is None or key in scans or not (simple or valid_key(key)):
+                if ident is None or key in scans or valid_header(key) is None:
                     raise ValueError("bad scan command")
                 scans[key] = record, recovery.scan(ident, raw_day, refs)
                 continue
             if record in BOUNDARIES:
                 recovery.upgrade(record)
                 continue
-            event = parse(record)
+            # Canonical reconstruction below also rejects duplicate
+            # fields. Keep the full Unicode checks for escaped code points.
+            event = parse(record) if b"\\u" in record else json.loads(record.decode("utf-8"))
             if type(event) is not list or len(event) not in (4, 5):
                 raise ValueError("bad command")
             op, ident, key, body = event[:4]
@@ -268,7 +289,7 @@ class Service:
             gc.set_threshold(65536, middle, old)
         self.journal = Journal(path)
         self.lock = threading.Lock()
-        self.session = Session.restore(self.journal.records())
+        self.session = Session.recover(self.journal)
 
     def handle(self, method, target, authorization=None, key=None, raw=b""):
         path, _, query = target.partition("?")
@@ -286,7 +307,7 @@ class Service:
                     candidate = Session(body)
                 else:
                     try:
-                        archive = Archive.read(body)
+                        archive = Archive.read(body, raw)
                         candidate = Session.restore(archive.records, archive)
                     except (Problem, ValueError, RecursionError) as exc:
                         raise Problem(422, "validation_failed") from exc
@@ -339,7 +360,7 @@ class Service:
             # Fail closed if an unexpected error (including a failed disk
             # commit) occurs after a memory update. Never serve that update.
             self.session = None
-            self.session = Session.restore(self.journal.records())
+            self.session = Session.recover(self.journal)
             raise
 
 

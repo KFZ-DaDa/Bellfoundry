@@ -7,11 +7,13 @@ release references, so recovery doesn't have to rerun the scheduling policy.
 
 from binascii import hexlify, unhexlify
 from collections import defaultdict
+from dataclasses import dataclass
 from operator import itemgetter
 from struct import Struct, iter_unpack, pack
 
 from domain import package_id, package_view, version_key
-from solver import Feasibility, accepted_pairs, advisory_revision, intervals
+from history import _Scan, _record
+from solver import Feasibility, bits, intervals
 from storage import (BEGIN_STAGE_2, BEGIN_STAGE_3, BEGIN_STAGE_4, DIRECT_STAGE_1,
                      DIRECT_STAGE_2, FROM_STAGE_1, encode)
 
@@ -23,6 +25,39 @@ _EXPLICIT_PLAIN = 1 << 15
 _ALIAS = 1 << 14
 _KNOWN_ALIAS = _EXPLICIT_PLAIN | _ALIAS
 _REFERENCE = _ALIAS - 1
+
+
+class _ScanColumns:
+    """Index decoded releases by their 16-bit wire codes during long replays.
+
+    A scan commonly reuses a deployment's package order with different
+    versions. Check that order once, then gather its releases and spellings
+    from parallel arrays. The tables are temporary and allocate no objects
+    per package per scan.
+    """
+
+    def __init__(self, items):
+        self.groups = [None] * 65536
+        self.refs = [None] * 65536
+        self.pairs = [None] * 65536
+        for code, entry in items.items():
+            self.add(code, entry)
+        self.orders = set()
+
+    def add(self, code, entry):
+        self.groups[code], self.refs[code], _, self.pairs[code] = entry
+
+    def resolve(self, codes):
+        # itemgetter returns tuples when there are two or more references.
+        fetch = itemgetter(*codes)
+        order = fetch(self.groups)
+        if order not in self.orders:
+            if None in order or len(set(order)) != len(order):
+                raise ValueError("unknown reference or duplicate package")
+            if len(self.orders) >= 512:
+                self.orders.clear()
+            self.orders.add(order)
+        return fetch(self.pairs), fetch(self.refs)
 
 
 class Releases:
@@ -38,6 +73,7 @@ class Releases:
         self._alias_ids = {}
         self._scan_items = {}
         self._scan_readers = {}
+        self.columns = None
 
     def add(self, body):
         name, version = package_id(body), body["version"]
@@ -52,10 +88,15 @@ class Releases:
         group = self.group_ids.setdefault(name, len(self.group_ids))
         self.groups.append(group)
         self.versions.append(key)
-        self._scan_items[ref] = self._entry(ref, item)
         if name[0] == "plain":
-            self._scan_items[_EXPLICIT_PLAIN | ref] = self._scan_items[ref]
-            self._scan_items[ref] = self._entry(ref, {"package": name[1], "version": version})
+            self._register(_EXPLICIT_PLAIN | ref, ref, item)
+            item = {"package": name[1], "version": version}
+        self._register(ref, ref, item)
+
+    def _register(self, code, ref, item):
+        entry = self._scan_items[code] = self._entry(ref, item)
+        if self.columns:
+            self.columns.add(code, entry)
 
     def _entry(self, ref, item):
         # Keep the wire spelling for retries and an immutable pair for
@@ -70,7 +111,7 @@ class Releases:
         if len(self._alias_ids) <= _REFERENCE:
             code = _KNOWN_ALIAS | len(self._alias_ids)
             self._alias_ids[ref, text] = code
-            self._scan_items[code] = self._entry(ref, dict(self.items[ref], version=text))
+            self._register(code, ref, dict(self.items[ref], version=text))
 
     def scan(self, did, key, body):
         # Deployment IDs contain no spaces. Keys can contain spaces and
@@ -104,7 +145,7 @@ class Releases:
         # A retry of a first use must still match its literal spelling.
         # Resolve the original command without registering anything new.
         entries = self.decode_scan(encoded, legacy=False, remember=False)
-        return [item for _, _, item, _ in entries] == body["packages"]
+        return [entry[2] for entry in entries] == body["packages"]
 
     def plan(self, upgrades):
         # Preserve the planner's order without storing up to 9,000 copies
@@ -132,9 +173,7 @@ class Releases:
             pairs.extend((self.dep_refs[did], ref))
         return pack(f">{len(pairs)}H", *pairs)
 
-    def decode_scan(self, encoded, legacy, *, remember=True):
-        """Resolve each code into its package group, release and original scan item."""
-        packed, sep, extra = encoded.partition(b",")
+    def scan_codes(self, packed):
         if len(packed) > 4 * len(self.group_ids):
             raise ValueError("too many scan references")
         raw = unhexlify(packed)
@@ -145,7 +184,12 @@ class Releases:
         reader = self._scan_readers.get(size)
         if reader is None:
             reader = self._scan_readers[size] = Struct(f">{size // 2}H").unpack
-        codes = reader(raw)
+        return reader(raw)
+
+    def decode_scan(self, encoded, legacy, *, remember=True):
+        """Resolve each code into its package group, release and original scan item."""
+        packed, sep, extra = encoded.partition(b",")
+        codes = self.scan_codes(packed)
         if legacy and (sep or max(codes, default=0) > _REFERENCE):
             raise ValueError("unexpected stage 1 scan flags")
         if not sep:
@@ -228,6 +272,24 @@ class PlanReceipt:
         return 201, encode({"plan": {**body, "upgrades": upgrades}})
 
 
+@dataclass(slots=True)
+class _Observation:
+    pairs: tuple
+    installed: tuple
+    active: int | None = None
+    scan: _Scan | None = None
+
+    def coverage(self, masks):
+        if self.active is None:
+            # No advisory bit can occur in two different package groups.
+            refs = self.installed
+            if len(refs) > 1:
+                self.active = sum(itemgetter(*refs)(masks))
+            else:
+                self.active = masks[refs[0]] if refs else 0
+        return self.active
+
+
 class Recovery:
     """Validate scan/plan histories before making restored state visible."""
 
@@ -238,9 +300,18 @@ class Recovery:
         self.receipts = {}
         self.stage = 1
         self.last_day = (b"0", 0)
-        self._coverage_at = None
+        self._catalog_valid = False
+        self._since_change = 0
         self._scans = {}
+        self._pending = {}
         self._plan_rules = {}
+        self._dirty = set()
+        self._alerts = defaultdict(list)
+        self._ids = []
+        self._masks, self._closable, self._target = [], [], []
+        self._ordered, self._links = {}, {}
+        self._plain, self._semantic = [], []
+        self._linked_groups = 0
 
     @property
     def legacy(self):
@@ -273,91 +344,172 @@ class Recovery:
             if str(day).encode() != raw_day:
                 raise ValueError("bad day")
             self.last_day = raw_day, day
-        minimum = self.domain.day if self.stage < 4 else max(
-            self.domain.known_floor, self.domain.day - 14)
-        if day < minimum:
+        domain = self.domain
+        late = day < domain.day
+        if late and (self.stage < 4 or day < domain.known_floor or day < domain.day - 14):
             raise ValueError("bad scan")
-        # Release references are append-only. A previously validated
-        # installation stays valid even after a yank or a schema upgrade.
+        # Repeated scans amortize a range sweep. Small or frequently
+        # changing catalogs use the ordinary incremental index instead.
+        if not self._catalog_valid:
+            self._since_change += 1
+            threshold = 8 if self._masks and len(self._dirty) <= 2 else 64
+            if self._since_change >= threshold:
+                self._coverage()
+
         cached = self._scans.get(encoded)
         if cached is None:
-            items = self.book.decode_scan(encoded, self.legacy)
-            installed = {item[0]: item[1] for item in items}
-            if len(installed) != len(items):
-                raise ValueError("duplicate package")
-            snapshot = tuple(map(itemgetter(3), items))
+            compact = b"," not in encoded
+            if compact and len(encoded) >= 8 and self.stage != 1 and self._catalog_valid:
+                if self.book.columns is None:
+                    self.book.columns = _ScanColumns(self.book._scan_items)
+                snapshot, installed = self.book.columns.resolve(self.book.scan_codes(encoded))
+            else:
+                items = self.book.decode_scan(encoded, self.legacy)
+                if len({item[0] for item in items}) != len(items):
+                    raise ValueError("duplicate package")
+                installed = tuple(map(itemgetter(1), items))
+                snapshot = tuple(map(itemgetter(3), items))
+            cached = _Observation(snapshot, installed)
             if len(self._scans) >= 2048:
                 self._scans.clear()
-            if b"," not in encoded:
-                self._scans[encoded] = snapshot, installed
+            if compact:
+                self._scans[encoded] = cached
+
+        dep = domain.deployments[did]
+        if not late and self._catalog_valid:
+            prior = self._pending.get(did)
+            if prior is not None:
+                # No coverage change or backfill can intervene without
+                # flushing this site. A clean replacement on the same day
+                # leaves no opening to carry forward and its intersection
+                # with any earlier inventory is empty. All other changes
+                # still use the full chronological fold.
+                previous_day = dep["last_scan_day"]
+                if previous_day != day or (prior is not cached and cached.coverage(self._masks)):
+                    self._record_scan(did, previous_day, prior)
+            self._pending[did] = cached
+            dep["last_scan_day"] = domain.day = day
         else:
-            snapshot, installed = cached
-        # Reconstruct in request order. A backfill can revise earlier
-        # openings without replacing the installation for a pending plan.
-        self.domain.replay_scan(did, day, snapshot)
-        dep = self.domain.deployments[did]
-        if dep["last_scan_day"] > day:
-            return ScanReceipt(dep, day)
-        self.installed[did] = installed
+            self.flush(did)
+            domain.replay_scan(did, day, cached.pairs)
+            if dep["last_scan_day"] > day:
+                return ScanReceipt(dep, day)
+        self.installed[did] = cached.installed
         if did not in self.receipts:
             self.receipts[did] = ScanReceipt(dep, day, self.legacy)
         return self.receipts[did]
 
-    def _revision(self):
-        return (len(self.book.items), advisory_revision(self.domain.advisories.values()),
-                sum(map(len, self.domain.yanked.values())))
+    def _record_scan(self, did, day, item):
+        history = self.domain.history
+        if item.scan is None or item.scan.day != day:
+            item.scan = _Scan(day, item.pairs, len(history._changes))
+        events = history.by_deployment[did].events
+        _record(events, day, item.coverage(self._masks), item.scan)
+        history._dirty.add(did)
+
+    def flush(self, did=None):
+        """Materialize the latest moment before a consumer can observe it.
+
+        Coverage changes need all current semantic versions. Settings
+        receipts and backfills need only the named deployment. Plan replay
+        uses the compact installed references except for dependency search.
+        """
+        pending = self._pending
+        if not pending or (did is not None and did not in pending):
+            return
+        history = self.domain.history
+        previous = None
+        for site in tuple(pending) if did is None else (did,):
+            item = pending.pop(site)
+            self._record_scan(site, self.domain.deployments[site]["last_scan_day"], item)
+            snapshot = item.pairs
+            if snapshot is not previous:
+                previous = snapshot
+                packages = dict(snapshot)
+                refs = self.installed[site]
+                if len(refs) > 1:
+                    keys = dict(itemgetter(*refs)(self._semantic))
+                else:
+                    keys = dict([self._semantic[refs[0]]]) if refs else {}
+            # History shares immutable semantic maps. Deployments retain
+            # their own mutable copy of the scanner's package spellings.
+            self.domain.deployments[site]["packages"] = packages.copy()
+            history._installed[site] = keys
+
+    def invalidate_catalog(self, op, ident, body):
+        """Record exactly which package's ranks or coverage need a new sweep."""
+        if op in ("releases", "yanks"):
+            name = package_id(body)
+            # Eligibility, ordering and dependency edges can change.
+            self._plan_rules.clear()
+        else:
+            if op == "advisories":
+                ident = body["advisory_id"]
+                a = self.domain.advisories[ident]
+                self._alerts[package_id(a)].append((1 << len(self._ids), a))
+                self._ids.append(ident)
+            name = package_id(self.domain.advisories[ident])
+            # Coverage affects extension proofs, but leaves already checked
+            # release ranks, shared slot costs and dependency edges intact.
+            for _, (_, _, _, exhausted, _) in self._plan_rules.values():
+                exhausted.clear()
+        self._dirty.add(name)
+        self._catalog_valid = False
+        self._since_change = 0
+        self._scans.clear()
 
     def _coverage(self):
-        revision = self._revision()
-        if revision == self._coverage_at:
+        if self._catalog_valid:
             return
-        self._coverage_at = revision
-        self._plan_rules.clear()
-        self._bits = {}
-        groups = defaultdict(list)
-        for i, advisory in enumerate(self.domain.advisories.values()):
-            self._bits[advisory["advisory_id"]] = 1 << i
-            if advisory["withdrawn_day"] is None:
-                groups[package_id(advisory)].append((i, advisory))
-        releases = defaultdict(list)
-        for ref, name in enumerate(self.book.names):
-            releases[name].append((self.book.versions[ref], ref))
-        self._masks = [0] * len(self.book.items)
-        self._closable = [0] * len(self.book.items)
-        self._target = [0] * len(self.book.items)
-        self._ordered = {}
-        self._plain = [name[0] == "plain" for name in self.book.names]
-        self._links = {}
-        for name, versions in self.domain.requirements.items():
-            for key, dependencies in versions.items():
-                ref = self.book.refs[name, key]
-                self._links[ref] = [(self.book.group_ids.get(dep), low, high)
-                                    for dep, low, high in dependencies]
-        for name, entries in releases.items():
-            entries.sort()
-            self._ordered[self.book.group_ids[name]] = [ref for _, ref in entries]
-            yanked = self.domain.yanked.get(name, ())
-            for rank, (version, ref) in enumerate(entries, 1):
-                # Ranks start at one. Zero marks an unavailable target.
-                if version not in yanked:
-                    self._target[ref] = rank
-            if name not in groups:
+        self._catalog_valid = True
+        self._scans.clear()
+        book, domain = self.book, self.domain
+        count = len(self._masks)
+        if count < len(book.items):
+            added = len(book.items) - count
+            self._masks.extend([0] * added)
+            self._closable.extend([0] * added)
+            self._target.extend([0] * added)
+            self._plain.extend(p[0] == "plain" for p in book.names[count:])
+            self._semantic.extend(zip(book.names[count:], book.versions[count:]))
+            # A newly released package may satisfy a requirement that used
+            # to reference an unknown name. Otherwise only new edges matter.
+            first = count if self._linked_groups == len(book.group_ids) else 0
+            self._linked_groups = len(book.group_ids)
+            if domain.requirements:
+                for ref in range(first, len(book.items)):
+                    name, key = self._semantic[ref]
+                    req = domain.requirements.get(name, {}).get(key)
+                    if req:
+                        self._links[ref] = [(book.group_ids.get(p), lo, hi) for p, lo, hi in req]
+
+        for name in self._dirty:
+            if name not in book.group_ids:
                 continue
-            versions = [entry[0] for entry in entries]
-            toggle = [0] * (len(entries) + 1)
-            for i, a in groups[name]:
-                for start, end in intervals(versions, a["ranges"], name[0]):
-                    toggle[start] ^= 1 << i
-                    toggle[end] ^= 1 << i
+            versions = sorted(domain.releases[name])
+            order = [book.refs[name, key] for key in versions]
+            self._ordered[book.group_ids[name]] = order
+            yanked = domain.yanked.get(name, ())
+            toggle = [0] * (len(order) + 1)
+            # Publication order is also the order of history's acceptance
+            # bits. Withdrawal never reassigns or renumbers an earlier bit.
+            for bit, advisory in self._alerts[name]:
+                if advisory["withdrawn_day"] is None:
+                    for start, end in intervals(versions, advisory["ranges"], name[0]):
+                        toggle[start] ^= bit
+                        toggle[end] ^= bit
+            matches = domain.history._matches[name]
             mask = 0
-            for delta, (_, ref) in zip(toggle, entries):
+            for rank, (delta, key, ref) in enumerate(zip(toggle, versions, order), 1):
                 mask ^= delta
-                self._masks[ref] = mask
+                self._masks[ref] = matches[key] = mask
+                self._target[ref] = 0 if key in yanked else rank
             common = -1
-            for _, ref in reversed(entries):
+            for ref in reversed(order):
                 self._closable[ref] = self._masks[ref] & ~common
                 if self._target[ref]:
                     common &= self._masks[ref]
+        self._dirty.clear()
 
     def _compile_plan(self, packed):
         """Derive the conditions each deployment must meet for these targets."""
@@ -407,38 +559,47 @@ class Recovery:
     def plan(self, day, slots, targets):
         """A completed plan is data. Enforce §§1 and 10 independently of rank."""
         if self.legacy:
-            packed = self.book.legacy_plan(targets)
+            key = self.book.legacy_plan(targets)
+        elif type(targets) is str:
+            key = targets
         else:
-            if type(targets) is not str or len(targets) > 8 * sum(map(len, self.installed.values())):
-                raise ValueError("bad plan")
-            packed = unhexlify(targets)
-            if len(packed) % 4 or packed.hex() != targets:
-                raise ValueError("bad plan encoding")
-
-        # Windows, freezes, actual installations and the slot limit are
-        # checked on every day. A catalog revision drops all compiled rules.
+            raise ValueError("bad plan")
         self._coverage()
-        if packed not in self._plan_rules:
+        if key not in self._plan_rules:
+            if isinstance(key, bytes):
+                packed = key
+            else:
+                if len(key) > 8 * sum(map(len, self.installed.values())):
+                    raise ValueError("bad plan")
+                packed = unhexlify(key)
+                if len(packed) % 4 or packed.hex() != key:
+                    raise ValueError("bad plan encoding")
             if len(self._plan_rules) >= 4:
                 self._plan_rules.clear()
-            self._plan_rules[packed] = self._compile_plan(packed)
-        used, shared, rules, exhausted, verified = self._plan_rules[packed]
+            self._plan_rules[key] = packed, self._compile_plan(packed)
+        # Sharing the bytes of repeated rollouts never skips checking the
+        # windows, freezes, actual installations or available capacity.
+        packed, (used, shared, rules, exhausted, verified) = self._plan_rules[key]
         if used > slots:
             raise ValueError("slot limit exceeded")
         domain = self.domain
         feasibility = None
-        accepted = accepted_pairs(domain, day) if used < slots else {}
+        groups = self.book.groups
+        width = len(self.book.group_ids)
+        weekday = day % 7
+        frozen = domain.frozen if domain._freezes else None
         for did, (selected, forbidden, selection) in zip(self.book.deployments, rules):
             installed = self.installed.get(did)
-            if (not installed or day % 7 not in domain.deployments[did]["windows"]
-                    or domain.frozen(did, day)):
+            if (not installed or weekday not in domain.deployments[did]["windows"]
+                    or (frozen and frozen(did, day))):
                 if selected:
                     raise ValueError("ineligible deployment")
                 continue
             # A scan with every known package already contains all targets.
             # No two entries have the same group, even across aliases.
-            if ((len(installed) < len(self.book.group_ids) and not selected.keys() <= installed.keys())
-                    or not forbidden.isdisjoint(installed.values())):
+            if ((selected and len(installed) < width
+                 and not selected.keys() <= {groups[r] for r in installed})
+                    or not forbidden.isdisjoint(installed)):
                 raise ValueError("illegal upgrade")
             if self._links and selected:
                 # Every edge is checked on the *final* releases. A repeated
@@ -446,18 +607,17 @@ class Recovery:
                 # the same incident edges, even if source versions differ.
                 # Membership and strict upgrades were rechecked above.
                 untouched = (() if len(selected) == len(installed) else
-                             tuple(r for g, r in installed.items() if g not in selected))
+                             tuple(r for r in installed if groups[r] not in selected))
                 final = selection, untouched
                 if final not in verified:
-                    self._check_dependencies(installed, selected)
+                    self._check_dependencies({groups[r]: r for r in installed}, selected)
                     if len(verified) >= 2048:
                         verified.clear()
                     verified.add(final)
             if used >= slots or len(selected) == len(installed):
                 continue
-            exempt = accepted.get(did, ())
-            ignored = sum(self._bits[aid] for aid in exempt)
-            if not any(self._closable[r] & ~ignored and g not in selected for g, r in installed.items()):
+            ignored = domain.history.by_deployment[did].accepted(day) if domain.acceptances else 0
+            if not any(self._closable[r] & ~ignored and groups[r] not in selected for r in installed):
                 continue
             if not self._links:
                 raise ValueError("unused slot")
@@ -466,14 +626,16 @@ class Recovery:
             # With this exact catalog and plan (including all paid slots),
             # an identical installation and fixed local selection that had
             # no extension cannot gain one when capacity only decreases.
-            signature = tuple(installed.values()), selection, ignored
+            signature = installed, selection, ignored
             spare = slots - used
             if exhausted.get(signature, -1) >= spare:
                 continue
             if feasibility is None:
+                self.flush()
                 paid = [(self.book.names[r], self.book.versions[r]) for r in shared]
                 feasibility = Feasibility(domain, paid)
             fixed = {self.book.names[r]: self.book.versions[r] for r in selected.values()}
+            exempt = (self._ids[i] for i in bits(ignored))
             if feasibility.can_add(did, fixed, spare, exempt):
                 raise ValueError("unused capacity")
             if len(exhausted) >= 2048:
@@ -484,3 +646,5 @@ class Recovery:
     def finish(self):
         if self.stage != 4:
             raise ValueError("missing stage boundary")
+        self.book.columns = None
+        self.flush()

@@ -120,6 +120,64 @@ class Revisions(unittest.TestCase):
         self.assertEqual(self.read("/deployments/d?as_of=4")["deployment"]["packages"][0]["version"], "1")
         self.assertEqual(self.read("/summary")["day"], 18)
 
+    def test_compact_history_replays_corrections_settings_and_revisions(self):
+        # Exercise both ordinary and compiled scan recovery. The same
+        # spelling can refer to different packages in different ecosystems.
+        path = "/deployments/d/scans"
+        plain = {"package": "p", "version": "1.0.0"}
+        first = dict(plain, ecosystem="heron")
+        second = dict(first, version="2.0.0")
+        for release in (plain, first, second):
+            self.write("/releases", dict(release, day=0))
+        self.write("/advisories", {"advisory_id": "a", "day": 0, "ecosystem": "heron",
+                                   "package": "p", "ranges": [{"introduced": None, "fixed": "2"}],
+                                   "likelihood": 300, "severity": 82})
+
+        def scan(day, version):
+            body = {"day": day, "packages": [dict(first, version=version), plain]}
+            return self.write(path, body, "s", 200)
+
+        for day in range(67):
+            scan(day, "1" if day % 2 == 0 else "2.0.0")
+        self.write("/deployments/d/changes", {"day": 67, "criticality": 3}, "o", 200)
+        self.write("/acceptances", {"day": 68, "until": 71, "deployment_id": "d",
+                                    "advisory_id": "a"}, "t")
+        self.write("/plans", {"day": 68, "slots": 0}, "o")
+        scan(69, "0!1")
+        scan(69, "2.0")
+        self.write("/advisories/a/amendments",
+                   {"day": 69, "ranges": [{"introduced": "2", "fixed": None}]}, status=200)
+        self.write("/plans", {"day": 70, "slots": 1}, "o")
+        expected = scan(70, "2.0")
+        self.assertEqual(scan(66, "2.0"), expected)
+        self.assertEqual(self.read("/summary?as_of=66&known=69")["risk"], 328)
+        self.assertEqual(self.read("/summary?as_of=66")["risk"], 0)
+        scan(70, "1.0")
+        scan(70, "2.0")
+        self.write("/advisories/a/exploited", {"day": 72, "since": 65}, status=200)
+        self.write("/plans", {"day": 73, "slots": 2}, "o")
+        queries = [endpoint + f"?as_of={day}&known={knowledge}"
+                   for endpoint in ("/summary", "/exposures")
+                   for day in range(64, 74) for knowledge in range(day, 74)]
+        before = [self.read(q) for q in queries]
+        self.transfer()
+        self.assertEqual([self.read(q) for q in queries], before)
+        self.assertEqual(self.read("/deployments/d"), expected)
+
+        # With compiled columns active, every group is still unique,
+        # unknown aliases still fail, and a failed import remains atomic.
+        snapshot = self.read("/_test/export")
+        for refs in (b"00010002", b"80000000", b"0000ffff", b"40010000", b"0000C001"):
+            corrupt = Archive()
+            for record in Archive.unpack(snapshot):
+                corrupt.append(record)
+            corrupt.append(b"Sd 73 " + refs + b" bad")
+            self.write("/_test/import", json.loads(corrupt.export()), status=422)
+            self.assertEqual(self.read("/_test/export"), snapshot)
+        self.write("/advisories/a/withdrawal", {"day": 73}, status=200)
+        self.assertEqual(self.read("/summary")["open_exposures"], 0)
+        self.transfer()
+
     def test_recovery_rechecks_expiration_amendments_and_ignored_closures(self):
         for version in ("1.0.0", "2.0.0"):
             self.write("/releases", {"day": 0, "package": "lib", "version": version})
