@@ -184,6 +184,23 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(best, service)
         self.assertLessEqual(service, baseline)
 
+    def test_small_independent_plans_minimize_loss_even_when_filling_is_costly(self):
+        rng = random.Random(1027)
+        for accepted in (False, True):
+            for seed in range(3200, 3300):
+                case = Case(seed, n=3, m=3)
+                case.rules = {}
+                if accepted:
+                    case.accepted = {(d, a) for d in case.here for a in case.issues if rng.random() < .4}
+                state = case.state()
+                options = {did: list(case.options(did)) for did in case.here}
+                plans = [dict(zip(options, rows)) for rows in product(*options.values())]
+                plans.sort(key=lambda chosen: case.loss(state, chosen))
+                for slots in (1, 2, 4, 8):
+                    best = next(row for row in plans if case.complete(row, slots, options))
+                    self.assertEqual(case.evaluate(state, choose, slots, options),
+                                     case.loss(state, best), (accepted, seed, slots))
+
     def test_larger_plans_against_every_legal_extension(self):
         for seed in range(50):
             case = Case(seed + 2000, n=5, m=3, count=3)

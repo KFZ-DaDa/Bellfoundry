@@ -224,15 +224,25 @@ the release spelling and exclude yanked releases and frozen deployments.
 The scheduler estimates loss through the next unfrozen maintenance window,
 up to seven days. It considers the risk removed, retained and introduced by
 each destination. Retained exposures keep their deadlines. Exploitation
-counts tenfold. The forecast for a currently unexploited advisory uses one
-plus its likelihood divided by 1,000. Days covered by an acceptance
+counts tenfold. The forecast for an unflagged advisory starts at one
+plus its likelihood divided by 1,000. When exploit reports arrive late,
+the planner increases the likelihood term up to threefold. It counts
+each report day and up to seven preceding exploit days. It divides
+that total by the number of flags plus two and adds up to two whole
+units to the likelihood coefficient. With only prompt reports it stays
+at one. Days covered by an acceptance
 contribute no loss, including when a destination would reopen a covered
 pair. A change to severity, ranges or withdrawal invalidates the affected
 price and feasibility calculations. When capacity is scarce the ranking
-puts more weight on loss per day. Summary risk always uses exact weights.
+puts more weight on loss per day. If an acceptance will lapse before a
+deployment’s next available window, spare capacity can fund a compatible
+move to a clean release. This never displaces a required upgrade.
+Summary risk always uses exact weights.
 
 For plain packages each installation costs one slot. Otherwise all
 deployments upgrading a package to the same version share one slot.
+When at most 2,048 combinations need checking, the scheduler can compare
+entire plans, including the impact of filling slots that raise risk.
 For independent packages, bids measure the additional risk removed by a
 destination after accounting for other choices already funded.
 
@@ -258,6 +268,7 @@ loopback servers. Run them from this directory with Python 3.12.
 ```sh
 python -B -m unittest discover -v
 python -B comparison.py --start 6 --seeds 3
+python -B comparison.py --acceptances
 python -B comparison.py --scenario revisions --scenario failures --scenario acceptances --scenario late --start 14 --seeds 3 --variants
 python -B check_limits.py --weekly
 python -B check_limits.py --weekly --pooled
@@ -265,7 +276,10 @@ python -B check_limits.py --contested
 python -B check_limits.py --linked 1
 python -B check_limits.py --dense --days 180
 python -B check_limits.py --days 180 --pooled
+python -B check_recovery.py --days 180 --sites 300
+python -B check_recovery.py --days 180 --sites 300 --revisions
 python -B check_history.py --days 180
+python -B check_history.py --days 180 --late
 python -B check_history.py --parallel
 python -B test_gauge_scale.py
 ```
@@ -273,7 +287,9 @@ python -B test_gauge_scale.py
 The comparison applies each plan through scans and sums daily risk on
 matched synthetic quarters. It compares the published starting policy,
 immediate risk reduction and the service. Add `--variants` for preventive
-updates and newest ties. The revision scenarios include combinations of
+updates and newest ties. Use `--forecast` to compare conservative,
+expiry-aware, high-likelihood and two adaptive forecasts. The revision
+scenarios include combinations of
 late exploitation flags, scan backfills, failed rollouts, acceptances,
 withdrawals and amendments. They compute loss from dated summaries after
 all scheduled corrections arrive. External events and failed deployment
@@ -281,7 +297,10 @@ draws are matched across policies. The actual open pairs can differ.
 To focus on cases with dependencies, add
 `--scenario clients --scenario cycles --scenario mixed`. Run
 `python -B test_gauge_bundles.py` for an independent one-day comparison
-against exhaustive enumeration on small fleets. These are generated data.
+against exhaustive enumeration on small fleets. The `--acceptances`
+benchmark measures the scheduler alone with 0 to 180,000 accepted pairs,
+including the next window after expiry. It checks the slots used and
+each resulting installation. These are generated data.
 
 The weekly checks put 300 deployments and 9,000 installations into the same
 window with 3,000 releases and 600 advisories. They cover distinct and
@@ -294,8 +313,16 @@ requests 180 full rollouts against unchanged scans with ten requirements
 per release. It then restores and compares the entire archive.
 
 The multi-day planning check verifies import, restart, sampled replies and
-archive equality. The history check compares saved end-of-day responses
+archive equality. The separate recovery benchmark builds a valid dense
+archive directly to isolate the time spent importing it. It checks exact
+re-export, dated summaries and scan replies. Add `--revisions` to amend
+a range, accept risk and backfill an earlier scan each day. It reports
+both wall and CPU time with in-memory SQLite. Use the multi-day planning check to include the
+complete write path, spelling aliases, a disk-backed import and a restart.
+
+The history check compares saved end-of-day responses
 with dated reads in shuffled order, before and after import and restart.
+Add `--late` to include corrections, revisions and prior knowledge.
 The longer checks can take several minutes. These checks include application
 and local database work. The last two commands also measure loopback HTTP
 with in-memory SQLite. The parallel check sends batches of 50 historical

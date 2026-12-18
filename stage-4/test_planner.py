@@ -4,8 +4,10 @@ import random
 from types import SimpleNamespace
 import unittest
 
-from domain import version_key
-from planner import _Bids, _Catalog, _factor, _intervals, _pack, _profits, _total, _unpack, choose
+from domain import Domain, version_key
+from planner import (_Bids, _Catalog, _Waivers, _eligible, _factor, _forecast, _intervals,
+                     _pack, _profits, _total, _unpack, choose)
+from solver import accepted_pairs, exempt_masks
 
 
 def _v(i):
@@ -275,6 +277,94 @@ class PlannerTests(unittest.TestCase):
             expected = 600 * severity * 10000 * 5 * 5 * 7 * 512
             self.assertEqual(bids.savings, [(expected << 10) + 600] * 300)
             self.assertEqual(sum(bids.savings), _total(next(bids.offers())[1]))
+
+    def test_shared_waiver_prices_match_each_individual_deadline(self):
+        # Interleave advisories from three packages in publication order.
+        # Each package uses its own compact numbering in the planner.
+        sites = [{"team_id": "t", "deployment_id": str(i), "criticality": 1 + i % 5,
+                  "windows": [0] if i % 2 else [0, 3]} for i in range(15)]
+        state = Domain({"deployments": sites, "teams": [{"team_id": "t", "token": "team"}],
+                        "ops_token": "o", "feed_token": "f", "scanner_token": "s"})
+        items = []
+        for name in ("app", "service", "lib"):
+            item = {"package": name, "ecosystem": "heron", "version": "1"}
+            items.append(item)
+            for version in ("1", "2", "3"):
+                state.apply("releases", None, dict(item, day=0, version=version), None)
+        for i in range(63):
+            a = dict(items[i % 3], day=0, severity=(0, 55, 75, 98)[i % 4],
+                     advisory_id=str(i), likelihood=i * 13,
+                     ranges=[{"introduced": None, "fixed": str(2 + i % 2)}])
+            del a["version"]
+            state.apply("advisories", None, a, None)
+            if i % 9 == 0:
+                state.apply("exploited", str(i), {"day": 0}, None)
+        for did in state.deployments:
+            state.apply("scans", did, {"day": 0, "packages": items}, None)
+        for did in state.deployments:
+            for i in range(63):
+                expiry = (int(did) + i) % 11
+                if expiry:
+                    state.apply("acceptances", "t", {"day": 14, "deployment_id": did,
+                                "advisory_id": str(i), "until": 13 + expiry}, None)
+        for day in (14, 17, 21, 28):
+            catalogs, jobs, _ = _eligible(state, day)
+            grouped = _Waivers(state, day, catalogs)
+            simple = accepted_pairs(state, day)
+            for did in state.deployments:
+                if day % 7 not in state.deployments[did]["windows"]:
+                    continue
+                pairs = simple.get(did, {})
+                self.assertEqual(grouped.get(did, {}), {k: min(v, day + 6) for k, v in pairs.items()})
+                self.assertEqual(grouped.exempt.get(did, {}), exempt_masks(state, catalogs, pairs))
+            for name, rows in jobs.items():
+                cat = catalogs[name]
+                bids = _Bids(cat, rows, state.exposures, day, 11, dict.fromkeys(state.deployments, 0), grouped)
+                for k, (i, did, gap, criticality) in enumerate(bids.jobs):
+                    gain = _profits(cat, i, 1 << 2, state.exposures[did], day, gap,
+                                    _factor(criticality, 11, gap), simple.get(did))
+                    self.assertEqual(bids.savings[k], gain[2])
+
+    def test_reporting_delay_affects_prediction_only(self):
+        p, q = ("plain", "left"), ("plain", "right")
+        ads = [_advisory("steady", [(0, 1)], 60, name=p),
+               _advisory("likely", [(0, 1)], 25, likelihood=1000, name=q)]
+        state = _state(ads, {p: _releases([0, 1]), q: _releases([0, 1])},
+                       {"a": {p: _v(0), q: _v(0)}}, {"a": {"steady": 0, "likely": 0}})
+        state.history = SimpleNamespace(_flags={"other": (10, 10)})
+        self.assertEqual(_forecast(state), 1)
+        self.assertEqual(choose(state, 10, 1)[0]["package"], "left")
+        state.history._flags["late"] = (10, 6)
+        self.assertEqual(_forecast(state), 2)
+        self.assertEqual(choose(state, 10, 1)[0]["package"], "right")
+        state.history._flags.update({i: (10, 0) for i in range(15)})
+        self.assertEqual(_forecast(state), 3)
+        ads[0]["exploited_day"] = 10
+        self.assertEqual(choose(state, 10, 1)[0]["package"], "left")
+
+    def test_expiring_acceptance_cannot_displace_a_required_fix(self):
+        p, q = ("plain", "left"), ("plain", "right")
+        ads = [_advisory("waived", [(0, 1)], 100, exploited=True, name=p),
+               _advisory("open", [(0, 1)], 1, name=q)]
+        state = _state(ads, {x: _releases(range(2)) for x in (p, q)},
+                       {"a": {p: _v(0), q: _v(0)}}, {"a": {"waived": 0, "open": 0}})
+        state.deployments["a"]["windows"] = [0]
+        state.acceptances = {("a", "waived"): 3}
+        state.accepted_until = lambda did, aid, day: state.acceptances[did, aid]
+
+        def packages(slots):
+            return {j["package"] for j in choose(state, 0, slots)}
+
+        self.assertEqual(packages(1), {"right"})
+        self.assertEqual(packages(2), {"left", "right"})
+        state.acceptances["a", "waived"] = 6
+        self.assertEqual(packages(2), {"right"})
+        state.acceptances["a", "waived"] = 0
+        # The current version of right and its upgrade both require the
+        # accepted package below the destination. Leave that package alone.
+        low, high = version_key(_v(0)), version_key(_v(1))
+        state.requirements = {q: {v: ((p, low, high),) for v in state.releases[q]}}
+        self.assertEqual(packages(2), {"right"})
 
     def test_prevention_is_eligible_and_does_not_hide_required_closures(self):
         p, q = ("plain", "p"), ("plain", "q")

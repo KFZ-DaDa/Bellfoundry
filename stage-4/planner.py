@@ -154,6 +154,85 @@ def _correction(start, life, weight, until, day, gap, scaled):
     return (4 * late - covered) * weight * scaled - bool(covered)
 
 
+class _Waivers(dict):
+    """Index the active pairs for one plan and its seven-day price horizon.
+
+    For a dense fleet, several deployments can have the same covered
+    advisories and expiry dates on one package. Project each distinct set
+    once. Nothing beyond the next maintenance cycle changes a bid.
+    """
+
+    def __init__(self, domain, day, catalogs):
+        super().__init__()
+        self.local = {}
+        self.exempt = {}
+        if not getattr(domain, "acceptances", None):
+            return
+        history = getattr(domain, "history", None)
+        if not history or len(domain.acceptances) <= 4 * len(domain.deployments):
+            for did, pairs in accepted_pairs(domain, day).items():
+                self[did] = pairs
+                self.exempt[did] = exempt_masks(domain, catalogs, pairs)
+                lines = defaultdict(list)
+                for aid, until in pairs.items():
+                    a = domain.advisories[aid]
+                    lines[a["ecosystem"], a["package"]].append((aid, until))
+                self.local[did] = {p: tuple(entries) for p, entries in lines.items()}
+            return
+
+        packages, indexes = {}, {}
+        for p, cat in catalogs.items():
+            mask = 0
+            for aid, local in cat.alert_bits.items():
+                bit = history._bits[aid]
+                mask |= bit
+                indexes[bit] = aid, local
+            packages[p] = mask
+
+        projections = {}
+        for did, dep in domain.deployments.items():
+            if day % 7 not in dep["windows"] or domain.frozen(did, day):
+                continue
+            log = history.by_deployment[did]
+            active = mask = log.accepted(day)
+            if not active:
+                continue
+            # All accepted requests precede this plan. No new interval
+            # can start during the forecast. Only expiry changes the set.
+            ends = []
+            for offset in range(1, 7):
+                later = log.accepted(day + offset)
+                if later != mask:
+                    ends.append((day + offset - 1, mask & ~later))
+                    mask = later
+                    if not mask:
+                        break
+            if mask:
+                ends.append((day + 6, mask))
+
+            pairs, ignored, lines = {}, {}, {}
+            for p in dep["packages"]:
+                here = packages.get(p, 0) & active
+                if not here:
+                    continue
+                key = tuple((until, m & here) for until, m in ends if m & here)
+                row = projections.get(key)
+                if row is None:
+                    entries, exempt = {}, 0
+                    for until, remaining in key:
+                        while remaining:
+                            bit = remaining & -remaining
+                            remaining ^= bit
+                            aid, local = indexes[bit]
+                            entries[aid] = until
+                            exempt |= local
+                    row = projections[key] = entries, exempt, tuple(entries.items())
+                entries, ignored[p], lines[p] = row
+                pairs.update(entries)
+            if pairs:
+                self[did], self.exempt[did], self.local[did] = pairs, ignored, lines
+
+
 class _Bids:
     """Simultaneously price a destination for all installations of a package."""
 
@@ -176,7 +255,7 @@ class _Bids:
         keep = (flags << _BITS) - flags
         return diff & keep & ~self.guard
 
-    def _clean_target(self, day, scans, scales):
+    def _clean_target(self, day, scans, scales, factors, accepted):
         """Price a common clean target when every deadline is unambiguous.
 
         A current exposure opened no later than the later of publication
@@ -185,19 +264,22 @@ class _Bids:
         """
         cat = self.catalog
         target = cat.targets[-1]
-        if cat.masks[target] or not scans:
+        if cat.masks[target] or (accepted and not isinstance(accepted, _Waivers)):
             return False
-        last = max(scans[did] for _, did, _, _ in self.jobs)
+        last = max(scans[did] for _, did, _, _ in self.jobs) if scans else day
         end = day + max(gap for _, _, gap, _ in self.jobs) - 1
         changes = [0] * (len(cat.cost) + 1)
-        for _, life, weight, published, spans in cat.terms:
-            if not weight or end <= published + life:
-                continue
-            if day <= max(published, last) + life:
-                return False
-            for a, b in spans:
-                changes[a] += 4 * weight
-                changes[b] -= 4 * weight
+        prices = {}
+        for aid, life, weight, published, spans in cat.terms:
+            if weight and end > published + life:
+                if day <= max(published, last) + life:
+                    return False
+                for a, b in spans:
+                    changes[a] += 4 * weight
+                    changes[b] -= 4 * weight
+                weight *= 5
+            if accepted:
+                prices[aid] = weight
         extra = 0
         for i, cost in enumerate(cat.cost):
             extra += changes[i]
@@ -205,6 +287,24 @@ class _Bids:
         self.winners = [target] * self.n
         self.savings = [changes[i] * scale + cat.masks[i].bit_count()
                         for (i, _, _, _), scale in zip(self.jobs, scales)]
+        if accepted:
+            # Discount only the covered prefix of this window. Identical
+            # versions and waiver schedules have the same per-unit credit.
+            adjustments = {}
+            for k, (i, did, gap, _) in enumerate(self.jobs):
+                entries = accepted.local.get(did, {}).get(cat.name)
+                if not entries:
+                    continue
+                key = i, gap, entries
+                credit = adjustments.get(key)
+                if credit is None:
+                    reduction = count = 0
+                    for aid, until in entries:
+                        if cat.alert_bits.get(aid, 0) & cat.masks[i]:
+                            reduction += prices[aid] * min(gap, until - day + 1)
+                            count += 1
+                    credit = adjustments[key] = reduction, count
+                self.savings[k] -= credit[0] * (factors[k] << _SHIFT) + credit[1]
         self.current = _pack(self.savings)
         if cat.name[0] != "plain":
             self._choices.append((target, 0, (1 << (_BITS * self.n)) - 1))
@@ -218,13 +318,13 @@ class _Bids:
         factors = [_factor(criticality, urgency, gap)
                    for _, _, gap, criticality in self.jobs]
         scales = [(factor * job[2]) << _SHIFT for factor, job in zip(factors, self.jobs)]
+        if self._clean_target(day, scans, scales, factors, accepted):
+            return
         covered = set()
         if accepted:
             for _, did, _, _ in self.jobs:
                 if did in accepted:
                     covered.update(cat.alert_bits.keys() & accepted[did].keys())
-        if not covered and self._clean_target(day, scans, scales):
-            return
         rate = _pack(scales)
         current = _pack([cat.cost[i] * scale + cat.masks[i].bit_count()
                          for i, scale in zip(sources, scales)])
@@ -975,7 +1075,7 @@ def _compatible(domain, catalogs, selected):
     return True
 
 
-def _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt):
+def _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt, incumbent=None):
     """Optimize the projected loss exactly when the whole product fits.
 
     Visit upgrades before 'stay'. All strict extensions of a plan are then
@@ -986,11 +1086,14 @@ def _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt):
     deployment with a new closure. Removing the others cannot raise cost.
     """
     variables, size = [], 1
+    coupled = bool(getattr(domain, "requirements", None))
     for did, dep in domain.deployments.items():
         if day % 7 not in dep["windows"] or domain.frozen(did, day):
             continue
         for p, v in dep["packages"].items():
-            cat = catalogs[p]
+            cat = catalogs.get(p)
+            if cat is None:  # An independent package with only one release.
+                continue
             i = cat.position(v)
             allowed = cat.live & (-2 << i)
             if allowed:
@@ -1034,9 +1137,11 @@ def _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt):
                 score += gain
         extensions = reachable.pop(signature, 0)
         spent = paid.bit_count()
-        if spent <= slots and _compatible(domain, catalogs, selected):
+        if spent <= slots and (not coupled or _compatible(domain, catalogs, selected)):
             if spent == slots or not extensions & ~signature:
-                value = score, -len(selected)
+                # Keep existing tie breaks when the cheap allocation
+                # already achieves the optimum on an independent fleet.
+                value = score, selected == incumbent, -len(selected)
                 if best is None or value > best:
                     best, result = value, selected
             extensions |= closing
@@ -1048,12 +1153,76 @@ def _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt):
     return result
 
 
-def _plan(domain, day, slots, *, likelihood=1, windows=True, prevent=False, mature=True):
+def _expiring(domain, day, slots, catalogs, selected, accepted):
+    """Use remaining capacity when acceptance ends before the next window.
+
+    Consider only direct moves that erase every known issue on the line.
+    A candidate can neither displace a mandatory fix nor introduce another
+    exposure. Charge shared targets once, including those already funded.
+    """
+    paid = {_slot(did, p, j) for (did, p), j in selected.items()}
+    jobs = defaultdict(list)
+    exposures = domain.exposures
+    for did, lines in accepted.local.items():
+        dep = domain.deployments[did]
+        if day % 7 not in dep["windows"] or domain.frozen(did, day):
+            continue
+        gap = _gap(domain, did, dep, day, True)
+        if gap <= 1:
+            continue
+        for name, entries in lines.items():
+            cat = catalogs.get(name)
+            if (not cat or not cat.targets or (did, name) in selected
+                    or name not in dep["packages"]):
+                continue
+            j = cat.targets[-1]
+            if cat.masks[j] or (len(paid) >= slots and _slot(did, name, j) not in paid):
+                continue
+            if not any(until < day + gap - 1 and aid in exposures[did] for aid, until in entries):
+                continue
+            source = cat.position(dep["packages"][name])
+            if source < j:
+                jobs[name].append((source, did, gap, dep["criticality"]))
+    if not jobs:
+        return
+    offers = {}
+    scans = {d: dep.get("last_scan_day", day) for d, dep in domain.deployments.items()}
+    for name, work in jobs.items():
+        cat = catalogs[name]
+        bids = _Bids(cat, work, exposures, day, 32, scans, accepted)
+        j = cat.targets[-1]
+        for (_, did, _, _), value in zip(bids.jobs, bids.savings):
+            if value > 0:
+                slot = _slot(did, name, j)
+                offer = offers.setdefault(slot, [0, name, j, []])
+                offer[0] += value
+                offer[3].append(did)
+    network = Network.cached(domain, catalogs) if getattr(domain, "requirements", None) else None
+    fixed = defaultdict(dict)
+    if network:
+        for (did, p), j in selected.items():
+            fixed[did][p] = j
+    for slot in sorted(offers, key=lambda k: (k not in paid, -offers[k][0], k)):
+        if len(paid) >= slots and slot not in paid:
+            break
+        _, name, j, members = offers[slot]
+        for did in sorted(members):
+            if network:
+                site = network.site(domain.deployments[did]["packages"])
+                if not site.singles(site.remaining(fixed[did]), name, 1 << j):
+                    continue
+                fixed[did][name] = j
+            selected[did, name] = j
+            paid.add(slot)
+
+
+def _plan(domain, day, slots, *, likelihood=1, windows=True, prevent=False, mature=True,
+          expiring=False):
     if not slots:
         return []
     catalogs, jobs, other = _eligible(domain, day, likelihood, windows)
-    accepted = accepted_pairs(domain, day)
-    exempt = {did: exempt_masks(domain, catalogs, pairs) for did, pairs in accepted.items()}
+    accepted = _Waivers(domain, day, catalogs)
+    exempt = accepted.exempt
     if exempt:
         # Accepted risks never force a slot. Their packages still belong
         # to the dependency graph and can move in support of another fix.
@@ -1070,6 +1239,8 @@ def _plan(domain, day, slots, *, likelihood=1, windows=True, prevent=False, matu
     if coupled and jobs:
         selected = _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt)
         if selected is not None:
+            if accepted and expiring:
+                _expiring(domain, day, slots, catalogs, selected, accepted)
             return _records(selected, catalogs)
     groups = {}
     if (not prevent and demand <= slots
@@ -1091,6 +1262,14 @@ def _plan(domain, day, slots, *, likelihood=1, windows=True, prevent=False, matu
     # extension here would also have been an extension in that problem.
     if coupled and not _compatible(domain, catalogs, selected):
         selected = _joint(domain, day, slots, catalogs, jobs, urgency, groups, accepted, exempt)
+    elif not coupled and groups and sum(map(len, jobs.values())) <= 11:
+        # Shared targets and forced adverse moves can make even an
+        # independent allocation suboptimal. Enumerate small portfolios.
+        better = _small(domain, catalogs, day, slots, urgency, windows, accepted, exempt, selected)
+        if better is not None:
+            selected = better
+    if accepted and expiring:
+        _expiring(domain, day, slots, catalogs, selected, accepted)
     return _records(selected, catalogs)
 
 
@@ -1099,5 +1278,18 @@ def _records(selected, catalogs):
              "version": catalogs[name].text[j]} for (did, name), j in selected.items()]
 
 
+def _forecast(domain):
+    """Raise the allowance for exploitation that has yet to be reported.
+
+    Include the report day and up to a week of preceding exploit days.
+    Two zero-day observations temper the first reports. With only prompt
+    reports, the rounded-down adjustment stays zero. Even at the cap a
+    prediction costs less than a confirmed exploit.
+    """
+    flags = getattr(getattr(domain, "history", None), "_flags", {})
+    days = sum(1 + min(7, reported - since) for reported, since in flags.values())
+    return 1 + min(2, days // (len(flags) + 2))
+
+
 def choose(domain, day, slots):
-    return _plan(domain, day, slots)
+    return _plan(domain, day, slots, likelihood=_forecast(domain), expiring=True)

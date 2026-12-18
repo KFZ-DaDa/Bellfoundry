@@ -10,10 +10,10 @@ Loss for those scenarios is recomputed after the last late reports arrive.
 import argparse
 from collections import defaultdict
 import random
-from time import perf_counter
+from time import perf_counter, process_time
 
 from domain import Domain, fix_by, version_key
-from planner import _plan, choose
+from planner import _forecast, _plan, choose
 from solver import Feasibility, Network, bits
 
 
@@ -91,12 +91,36 @@ def net_today(state, day, slots):
 
 def preventive(state, day, slots):
     """Spend spare slots on upgrades that add no known exposure."""
-    return _plan(state, day, slots, prevent=True)
+    return _plan(state, day, slots, likelihood=_forecast(state), expiring=True, prevent=True)
 
 
 def newest(state, day, slots):
     """Always move to the newest release on ties in the known advisory set."""
-    return _plan(state, day, slots, mature=False)
+    return _plan(state, day, slots, likelihood=_forecast(state), expiring=True, mature=False)
+
+
+def expiring(state, day, slots):
+    """Consider a clean target if an acceptance is about to lapse."""
+    return _plan(state, day, slots, expiring=True)
+
+
+def higher_likelihood(state, day, slots):
+    """Forecast a larger chance of an exploit before the next window."""
+    return _plan(state, day, slots, likelihood=3, expiring=True)
+
+
+def damped(state, day, slots):
+    """Increase the coefficient every two days of mean reporting lag."""
+    flags = state.history._flags.values()
+    count = len(flags) + 2
+    delay = sum(min(7, seen - since) for seen, since in flags)
+    factor = 1 + min(2, (delay + count) // (2 * count))
+    return _plan(state, day, slots, likelihood=factor, expiring=True)
+
+
+def fixed(state, day, slots):
+    """Use the conservative forecast regardless of observed reporting delays."""
+    return _plan(state, day, slots)
 
 
 def _v(name, number, alias=False):
@@ -360,10 +384,46 @@ def compare(policies, seeds, days=90, scenarios=SCENARIOS):
     for mode in scenarios:
         samples = [[_quarter(policy, seed, mode, days) for policy in policies] for seed in seeds]
         row = list(map(sum, zip(*samples)))
-        print(mode, *row, "above baseline", sum(s[-1] > s[0] for s in samples), flush=True)
+        print(mode, *row, "higher loss than first policy", sum(s[-1] > s[0] for s in samples), flush=True)
         totals = [x + y for x, y in zip(totals, row)]
     print("total", *totals)
     return totals
+
+
+def stress_acceptances():
+    """Time the same 180,000-exposure fleet with different expiry coverage."""
+    sites = [{"deployment_id": f"d{j}", "team_id": "t", "criticality": 1 + j % 5,
+              "windows": [0]} for j in range(300)]
+    state = Domain({"teams": [{"team_id": "t", "token": "team"}], "deployments": sites,
+                    "feed_token": "f", "scanner_token": "s", "ops_token": "o"})
+    names = [("heron", f"p{j}") for j in range(30)]
+    for p in names:
+        for version in ("1.0", "1.1", "1.2"):
+            state.apply("releases", None, dict(_record(p, version), day=0), None)
+    for i in range(600):
+        state.apply("advisories", None, {
+            "advisory_id": f"a{i}", "package": names[i % 30][1], "ecosystem": "heron",
+            "severity": 60 + i % 41, "likelihood": i, "day": 0,
+            "ranges": [{"introduced": None, "fixed": "1.2"}]}, None)
+    for did in state.deployments:
+        _scan(state, 0, did, dict.fromkeys(names, "1.0"))
+
+    previous = 0
+    for count in (0, 6, 300, 600):
+        for i, did in enumerate(state.deployments):
+            for n in range(previous, count):
+                state.apply("acceptances", None, {
+                    "day": 0, "until": 2, "deployment_id": did,
+                    "advisory_id": f"a{(i + n) % 600}"}, None)
+        previous = count
+        for day, slots in ((0, 8), (0, 30), (7, 8)):
+            start, cpu = perf_counter(), process_time()
+            jobs = choose(state, day, slots)
+            elapsed = perf_counter() - start, process_time() - cpu
+            used, _ = _check(state, day, slots, jobs)
+            assert len(used) == slots and len(jobs) == slots * len(sites)
+            print(len(state.acceptances), "acceptances, day", day, slots, "slots,",
+                  len(jobs), "upgrades, %.3f s wall, %.3f s CPU" % elapsed, flush=True)
 
 
 def stress(mode, eco, slots, count=300):
@@ -428,11 +488,15 @@ if __name__ == "__main__":
     parser.add_argument("--days", type=int, default=90)
     parser.add_argument("--scenario", action="append", choices=SCENARIOS)
     parser.add_argument("--variants", action="store_true", help="include extra forecasting variants")
+    parser.add_argument("--forecast", action="store_true", help="compare forecast sensitivity")
     parser.add_argument("--stress", action="store_true", help="time large plans instead of quarters")
+    parser.add_argument("--acceptances", action="store_true", help="time large accepted-risk plans")
     args = parser.parse_args()
     if not 1 <= args.days <= 180 or args.seeds < 1:
         parser.error("supply positive --seeds and --days between 1 and 180")
-    if args.stress:
+    if args.acceptances:
+        stress_acceptances()
+    elif args.stress:
         for scenario in ("dense", "random", "ring", "sparse"):
             stress(scenario, "plain", 1000)
         stress("random", "heron", 40)
@@ -442,4 +506,6 @@ if __name__ == "__main__":
     else:
         policies = (starting_policy, net_today, preventive, newest, choose) if args.variants else (
             starting_policy, net_today, choose)
+        if args.forecast:
+            policies = (fixed, expiring, higher_likelihood, damped, choose)
         compare(policies, range(args.start, args.start + args.seeds), args.days, args.scenario or SCENARIOS)
