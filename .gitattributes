@@ -1,0 +1,5 @@
+# Preserve the console downloads and the exact mandate bytes on every platform.
+/room-*.json -text
+/mandates/*.md -text
+/usage.json -text
+/factory/*.json -text

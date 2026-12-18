@@ -1,0 +1,149 @@
+{
+  "probe_blob": "b6ddf2968c470306bfe4fbf46f30383b0259580c",
+  "samples": [
+    {
+      "commit": "9400daf24496b9477a76e6ee8114a998067660a4",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.4316,
+      "cpu_seconds": 0.428,
+      "restart_seconds": 0.61,
+      "within_time": true
+    },
+    {
+      "commit": "35deba8913fbdf6b1db5a6729a05f0264bd1f6bc",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3614,
+      "cpu_seconds": 0.351,
+      "restart_seconds": 0.55,
+      "within_time": true
+    },
+    {
+      "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3389,
+      "cpu_seconds": 0.311,
+      "restart_seconds": 0.52,
+      "within_time": true
+    },
+    {
+      "commit": "2793dcd2fdf24831dbae2139ffc8697509f26a53",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3542,
+      "cpu_seconds": 0.33,
+      "restart_seconds": 0.549,
+      "within_time": true
+    },
+    {
+      "commit": "35deba8913fbdf6b1db5a6729a05f0264bd1f6bc",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3527,
+      "cpu_seconds": 0.347,
+      "restart_seconds": 0.55,
+      "within_time": true
+    },
+    {
+      "commit": "2793dcd2fdf24831dbae2139ffc8697509f26a53",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3351,
+      "cpu_seconds": 0.326,
+      "restart_seconds": 0.52,
+      "within_time": true
+    },
+    {
+      "commit": "9400daf24496b9477a76e6ee8114a998067660a4",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.4198,
+      "cpu_seconds": 0.412,
+      "restart_seconds": 0.61,
+      "within_time": true
+    },
+    {
+      "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3365,
+      "cpu_seconds": 0.319,
+      "restart_seconds": 0.519,
+      "within_time": true
+    },
+    {
+      "commit": "2793dcd2fdf24831dbae2139ffc8697509f26a53",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3247,
+      "cpu_seconds": 0.315,
+      "restart_seconds": 0.52,
+      "within_time": true
+    },
+    {
+      "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3265,
+      "cpu_seconds": 0.311,
+      "restart_seconds": 0.519,
+      "within_time": true
+    },
+    {
+      "commit": "35deba8913fbdf6b1db5a6729a05f0264bd1f6bc",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3445,
+      "cpu_seconds": 0.349,
+      "restart_seconds": 0.55,
+      "within_time": true
+    },
+    {
+      "commit": "9400daf24496b9477a76e6ee8114a998067660a4",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3973,
+      "cpu_seconds": 0.404,
+      "restart_seconds": 0.58,
+      "within_time": true
+    },
+    {
+      "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3197,
+      "cpu_seconds": 0.309,
+      "restart_seconds": 0.519,
+      "within_time": true
+    },
+    {
+      "commit": "9400daf24496b9477a76e6ee8114a998067660a4",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3998,
+      "cpu_seconds": 0.403,
+      "restart_seconds": 0.641,
+      "within_time": true
+    },
+    {
+      "commit": "2793dcd2fdf24831dbae2139ffc8697509f26a53",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3231,
+      "cpu_seconds": 0.324,
+      "restart_seconds": 0.519,
+      "within_time": true
+    },
+    {
+      "commit": "35deba8913fbdf6b1db5a6729a05f0264bd1f6bc",
+      "writing_events": 54051,
+      "checked_pairs": 98,
+      "import_seconds": 0.3489,
+      "cpu_seconds": 0.362,
+      "restart_seconds": 0.551,
+      "within_time": true
+    }
+  ]
+}

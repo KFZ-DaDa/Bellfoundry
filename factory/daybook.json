@@ -1,0 +1,734 @@
+{
+  "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+  "matching_views": 91,
+  "views": [
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 0,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 1,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 2,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 3,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 4,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 5,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 6,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 7,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 0,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 1,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 2,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 3,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 4,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 5,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 6,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 7,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 1,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 2,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 3,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 4,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 5,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 6,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 7,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 2,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 3,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 4,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 5,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 6,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 7,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 3,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 4,
+      "exploited_open": 0,
+      "known": 4,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 4,
+      "exploited_open": 0,
+      "known": 5,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 4,
+      "exploited_open": 0,
+      "known": 6,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 4,
+      "exploited_open": 0,
+      "known": 7,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 4,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 4,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 4,
+      "exploited_open": 1,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 4,
+      "exploited_open": 1,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 4,
+      "exploited_open": 1,
+      "known": 12,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 5,
+      "exploited_open": 0,
+      "known": 5,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 5,
+      "exploited_open": 0,
+      "known": 6,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 5,
+      "exploited_open": 0,
+      "known": 7,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 5,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 5,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 5,
+      "exploited_open": 1,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 5,
+      "exploited_open": 1,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 5,
+      "exploited_open": 1,
+      "known": 12,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 6,
+      "exploited_open": 0,
+      "known": 6,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 6,
+      "exploited_open": 0,
+      "known": 7,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 6,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 6,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 6,
+      "exploited_open": 1,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 6,
+      "exploited_open": 1,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 6,
+      "exploited_open": 1,
+      "known": 12,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 7,
+      "exploited_open": 0,
+      "known": 7,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 7,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 7,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 450
+    },
+    {
+      "day": 7,
+      "exploited_open": 1,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 7,
+      "exploited_open": 1,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 0,
+      "risk": 4500
+    },
+    {
+      "day": 7,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 0,
+      "overdue": 0,
+      "risk": 0
+    },
+    {
+      "day": 8,
+      "exploited_open": 0,
+      "known": 8,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 2250
+    },
+    {
+      "day": 8,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 2250
+    },
+    {
+      "day": 8,
+      "exploited_open": 1,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 22500
+    },
+    {
+      "day": 8,
+      "exploited_open": 1,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 22500
+    },
+    {
+      "day": 8,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 0,
+      "overdue": 0,
+      "risk": 0
+    },
+    {
+      "day": 9,
+      "exploited_open": 0,
+      "known": 9,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 2250
+    },
+    {
+      "day": 9,
+      "exploited_open": 1,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 22500
+    },
+    {
+      "day": 9,
+      "exploited_open": 1,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 22500
+    },
+    {
+      "day": 9,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 0,
+      "overdue": 0,
+      "risk": 0
+    },
+    {
+      "day": 10,
+      "exploited_open": 1,
+      "known": 10,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 22500
+    },
+    {
+      "day": 10,
+      "exploited_open": 1,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 22500
+    },
+    {
+      "day": 10,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 0,
+      "overdue": 0,
+      "risk": 0
+    },
+    {
+      "day": 11,
+      "exploited_open": 1,
+      "known": 11,
+      "open_exposures": 1,
+      "overdue": 1,
+      "risk": 22500
+    },
+    {
+      "day": 11,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 0,
+      "overdue": 0,
+      "risk": 0
+    },
+    {
+      "day": 12,
+      "exploited_open": 0,
+      "known": 12,
+      "open_exposures": 0,
+      "overdue": 0,
+      "risk": 0
+    }
+  ]
+}

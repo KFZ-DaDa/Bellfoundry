@@ -1,0 +1,29 @@
+{
+  "mandates": {
+    "foreman": "ed578965452a0d5f5586066c12c7d5bfde1b2ec9cc51cd102c35306e2f963548",
+    "gauge": "402897b35f58c7dc41d57a3d241a80e112fb1c964f10dc0ff1165c36fb5e8a53",
+    "smith": "6f1a2de2df6fb8407079d0d9f82f884ce05fbe97bdc1145bb96c9e1371c81138"
+  },
+  "releases": [
+    {
+      "commit": "011e9fe6457a600d8c64cd9d89865111531f1768",
+      "tree": "5fb701c6bab74bf4c0d2975eef081279cf8c066f",
+      "download_sha256": "668d668cfb076d76a981d0c59381601620e957e79a3bddddeaabbfc6aacb0994"
+    },
+    {
+      "commit": "adb63246fc6e9f1c5f93f159185cadfbbb6109e8",
+      "tree": "2281177eb0a757b52709b197be67ffc238ca8ebe",
+      "download_sha256": "c043837a0d414bdef78b7d287f786b5a52336a61dc2799c95fb1cca07966e31e"
+    },
+    {
+      "commit": "e4adb206b00e4a1a45f8bff253a9f4d394ca20c2",
+      "tree": "968e16eed72e9f914c70693a1910278a09512220",
+      "download_sha256": "5bbe468d33e7f564f8c87b88d985a347e1fb7efe186200dc12ee88fff72d43ff"
+    },
+    {
+      "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+      "tree": "315b462f1857dabb5656025b4f170228cb1f7248",
+      "download_sha256": "b42fbb60491f5a72241b570f59e5f182c53179c7df77a2138166959d44a3600b"
+    }
+  ]
+}

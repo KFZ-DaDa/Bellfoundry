@@ -1,0 +1,89 @@
+[
+  {
+    "room": 1,
+    "title": "Why did 2,250 turn into 450?",
+    "steps": [
+      ["Reproduce", "Gauge", "16:11:51", "After a restore, the detail view still showed an overdue item. The summary lost its fivefold penalty."],
+      ["Add the test", "Gauge", "097d820", "Gauge reproduced the mismatch over HTTP. A regression test gave Smith a case to check against."],
+      ["Repair", "Smith", "34bd514", "Smith restored the original opening date and the deadline totals together. Foreman integrated that change."],
+      ["Retest", "Gauge", "16:16:00", "Gauge reran the failed case and the dense workload. All eight preliminary contract checks now passed."]
+    ]
+  },
+  {
+    "room": 1,
+    "title": "What did eight passes miss?",
+    "steps": [
+      ["Block", "Gauge", "18:03:10", "The public tests passed. Six requests with many tied choices still exceeded one second, so Gauge blocked release."],
+      ["Reproduce", "Foreman", "18:30:43", "The answers were correct, but the slowest request took 1.697 seconds. Foreman found repeated scoring."],
+      ["Repair", "Foreman", "011e9fe", "The new planner shared scores across equivalent upgrades. A new test checked all 1,000 choices in order."],
+      ["Time it", "Foreman", "19:00:37", "The same reproduction peaked at 256 milliseconds. The release stayed on hold for independent review."],
+      ["Approve", "Gauge", "19:07:53", "All six retests matched the expected order and total risk. The slowest took 318 milliseconds. Gauge approved the new revision."]
+    ]
+  },
+  {
+    "room": 2,
+    "title": "Why did the browser say no?",
+    "steps": [
+      ["Reproduce", "Gauge", "20:11:22", "The browser could fetch the fleet directly. On the same computer, the dashboard refused the exact same input."],
+      ["Block", "Gauge", "20:14:36", "A space at the edge of a valid value was enough. Gauge checked ordinary and internal spaces too, then blocked the release."],
+      ["Propose", "Smith", "20:15:24", "Some characters need encoding in transit. Smith proposed labeling encoded requests so a literal string could retain its own meaning."],
+      ["Repair", "Smith", "d87f6a2", "Smith implemented the service side. Ordinary requests keep their previous representation."],
+      ["Integrate", "Foreman", "adb6324", "Foreman fixed the dashboard and its tests. The browser preserves the exact value through paste and edit."],
+      ["Approve", "Gauge", "20:45:01", "Gauge swapped roles across 29 pairs. All 59 valid opens and 58 refreshes worked. None of the 59 denials left the fleet on screen."]
+    ]
+  },
+  {
+    "room": 2,
+    "title": "Did the import really miss its limit?",
+    "steps": [
+      ["Handoff", "Smith", "19:58:32", "The engineer reported a 9.17-second import. The service had little headroom against a ten-second limit."],
+      ["Investigate", "Foreman", "20:07:05", "Another run took 11.052 seconds. Its process started before the last edit. The team could not attribute this timing to the new commit."],
+      ["Repeat", "Foreman", "20:09:13", "Two fresh runs on the clean revision took 7.908 and 8.492 seconds. Both exports matched the original archive."],
+      ["Release", "Foreman", "20:45:52", "The final report retained the timing concern. A local 111,780-event import took 8.427 seconds after the interface changes."]
+    ]
+  },
+  {
+    "room": 3,
+    "title": "Can a valid plan survive a restart?",
+    "steps": [
+      ["Reproduce", "Gauge", "21:08:35", "While checking a stored plan, the solver read a map of installed packages as a deployment ID. It crashed on a deliberately incomplete plan."],
+      ["Extend", "Gauge", "21:11:07", "Thirty interdependent packages also produced a valid plan that crashed on restart. The live planner had answered correctly for three different budgets."],
+      ["Keep the case", "Gauge", "75fc543", "The tests cover the cycle, replay and the order in which history changes. Run factory/ring.py for a small HTTP demonstration."],
+      ["Repeat", "Smith", "21:58:52", "All three budgets and restart now worked. Other files were still changing, so Smith kept the claim local to that run."],
+      ["Approve", "Gauge", "22:38:13", "Gauge verified the clean release. Its 106 tests included restart, retry and transfer from the earlier services."]
+    ]
+  },
+  {
+    "room": 3,
+    "title": "What happens one slot short?",
+    "steps": [
+      ["Find", "Foreman", "21:25:41", "Thirty linked packages have a hundred releases each. With unequal starting versions, proving that 29 slots could do nothing took 2.84 seconds before HTTP."],
+      ["Vary the scans", "Gauge", "21:30:42", "Changing the scans daily made the problem visible on restore too. Plans took 3.00 to 3.38 seconds. Import took 12.85 seconds."],
+      ["Keep the case", "Gauge", "f480415", "This workload is in test_gauge_scale.py. One identical scan repeated would have hidden the cost."],
+      ["Repair", "Smith", "6f7dfe3", "Propagate the allowed version ranges through forced upgrades and reuse feasibility checks across the fleet."],
+      ["Recheck", "Smith", "22:02:23", "On the final commit, four short plans took 69 to 192 ms. With the thirtieth slot, all thirty exposures closed. Import took 1.008 seconds using in-memory SQLite."],
+      ["Verify", "Gauge", "22:38:13", "The independent review also checked 192 small optima and 4,304 historical summaries. The larger cases test legality and completeness, without claiming optimality."]
+    ]
+  },
+  {
+    "room": 4,
+    "title": "Why did recovery repeat work?",
+    "steps": [
+      ["Find", "Gauge", "23:35:50", "Late scans triggered a periodic coverage rebuild, then skipped the only path that needed it."],
+      ["Measure", "Gauge", "23:37:56", "Two imports exported identical bytes. Profiling 9,943 writes exposed 20 unused sweeps. The output alone could not show the regression."],
+      ["Assign", "Foreman", "00:31:36", "A full HTTP import at 9400daf took 10.1585 seconds. Foreman set a file boundary and asked Smith for a bounded test."],
+      ["Change", "Foreman", "35deba8", "Foreman changed recovery to reuse immutable inventories when replaying late reports."],
+      ["Integrate", "Smith", "2793dcd", "Smith avoided reconstructing an empty suffix of history. The change also kept later advisory changes intact."],
+      ["Retest", "Gauge", "00:45:28", "The same 9,943 writes now triggered zero unused sweeps. Both imports returned 204 and preserved the exported bytes. This test isolates one issue. Full HTTP timing is a separate check."]
+    ]
+  },
+  {
+    "room": 4,
+    "title": "Where does the room record end?",
+    "steps": [
+      ["Last receipt", "Foreman", "1859bde", "This is the last of 13 author commit receipts in the fourth Band file. The connection dropped before review of the final two revisions."],
+      ["First gap", "Foreman", "1fa132c", "Git records the pricing change. The operator matched its full revision and Git summary to a completed command in the original Foreman session. There is no Band receipt."],
+      ["Final tree", "Foreman", "b8ce386", "The provider recorded a second completed commit. The independent seat verdict is missing. A separate operator run passed all 32 public checks on this clean revision. See factory/evidence.json."]
+    ]
+  }
+]

@@ -1,0 +1,815 @@
+[
+  {
+    "scope": "full",
+    "events": 900,
+    "names": [
+      "Foreman",
+      "Gauge",
+      "Smith"
+    ],
+    "start": "2026-12-17T15:47:37.879Z",
+    "end": "2026-12-17T19:09:08.647Z",
+    "seconds": 12090.768,
+    "addressed": {
+      "Foreman -> Gauge": 18,
+      "Foreman -> Smith": 9,
+      "Gauge -> Foreman": 24,
+      "Gauge -> Smith": 9,
+      "Smith -> Foreman": 7,
+      "Smith -> Gauge": 5
+    },
+    "user_text": 1,
+    "seat_text": 61,
+    "stage": 1,
+    "commit": "011e9fe6457a600d8c64cd9d89865111531f1768",
+    "by_role": {
+      "foreman": {
+        "input": 459060,
+        "cache_read": 75172753,
+        "cache_write": 0,
+        "output": 187086
+      },
+      "gauge": {
+        "input": 225154,
+        "cache_read": 26862681,
+        "cache_write": 0,
+        "output": 66678
+      },
+      "smith": {
+        "input": 116484,
+        "cache_read": 6402276,
+        "cache_write": 0,
+        "output": 36160
+      }
+    },
+    "tokens": {
+      "input": 800698,
+      "cache_read": 108437710,
+      "cache_write": 0,
+      "output": 289924
+    },
+    "review_runs": [
+      {
+        "mode": "isolated",
+        "track": "exposure",
+        "started_at": "2026-12-17T18:54:52.027270+00:00",
+        "finished_at": "2026-12-17T18:56:08.410177+00:00",
+        "state": "completed",
+        "claimed_stage": "1",
+        "implementation_stage": "1",
+        "share": 1.0,
+        "checks": {
+          "1": {
+            "collected": 8,
+            "passed": 8,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_1/test_sample.py": {
+                "passed": 8,
+                "total": 8
+              }
+            }
+          }
+        },
+        "suite_digests": {
+          "1": "38b26d267706c7b1889f172aadc38a05bb38e07c8000fff6078d7f89a516b97d"
+        },
+        "stages": {
+          "1": "pass"
+        },
+        "overshoot": null,
+        "report_sha256": "6887ca0430e2ee43512df136bd91f14a29df760fd1d285fadb7f8f2aecd26e3d",
+        "ticket": "b1aba4ac-56df-4347-9cd5-054700eeadac"
+      }
+    ],
+    "replays": [
+      {
+        "seed": 31337,
+        "profile": null,
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 46292527,
+        "calls": 5155,
+        "max_ms": 44.23,
+        "elapsed": 107.173
+      },
+      {
+        "seed": 42971,
+        "profile": null,
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 30744448,
+        "calls": 5010,
+        "max_ms": 101.21,
+        "elapsed": 97.39
+      },
+      {
+        "seed": 71663,
+        "profile": null,
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 29085582,
+        "calls": 4925,
+        "max_ms": 35.98,
+        "elapsed": 65.213
+      },
+      {
+        "seed": 7127,
+        "profile": null,
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 100,
+          "advisories": 600,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 87975325,
+        "calls": 10242,
+        "max_ms": 83.64,
+        "elapsed": 209.748
+      }
+    ]
+  },
+  {
+    "scope": "full",
+    "events": 619,
+    "names": [
+      "Foreman",
+      "Gauge",
+      "Smith"
+    ],
+    "start": "2026-12-17T19:12:52.901Z",
+    "end": "2026-12-17T20:45:53.149Z",
+    "seconds": 5580.248,
+    "addressed": {
+      "Foreman -> Gauge": 15,
+      "Foreman -> Smith": 10,
+      "Gauge -> Foreman": 7,
+      "Gauge -> Smith": 5,
+      "Smith -> Foreman": 8,
+      "Smith -> Gauge": 6
+    },
+    "user_text": 1,
+    "seat_text": 33,
+    "stage": 2,
+    "commit": "adb63246fc6e9f1c5f93f159185cadfbbb6109e8",
+    "by_role": {
+      "foreman": {
+        "input": 339063,
+        "cache_read": 40405644,
+        "cache_write": 0,
+        "output": 103945
+      },
+      "gauge": {
+        "input": 207934,
+        "cache_read": 19578977,
+        "cache_write": 0,
+        "output": 54765
+      },
+      "smith": {
+        "input": 202967,
+        "cache_read": 20787987,
+        "cache_write": 0,
+        "output": 85287
+      }
+    },
+    "tokens": {
+      "input": 749964,
+      "cache_read": 80772608,
+      "cache_write": 0,
+      "output": 243997
+    },
+    "review_runs": [
+      {
+        "mode": "isolated",
+        "track": "exposure",
+        "started_at": "2026-12-17T20:32:36.577278+00:00",
+        "finished_at": "2026-12-17T20:34:26.747240+00:00",
+        "state": "completed",
+        "claimed_stage": "2",
+        "implementation_stage": "2",
+        "share": 1.0,
+        "checks": {
+          "1": {
+            "collected": 8,
+            "passed": 8,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_1/test_sample.py": {
+                "passed": 8,
+                "total": 8
+              }
+            }
+          },
+          "2": {
+            "collected": 12,
+            "passed": 12,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_2/test_sample.py": {
+                "passed": 12,
+                "total": 12
+              }
+            }
+          }
+        },
+        "suite_digests": {
+          "1": "38b26d267706c7b1889f172aadc38a05bb38e07c8000fff6078d7f89a516b97d",
+          "2": "f629d38deacadf0cce45a8a13e87c2daa16c6a556ea8e4fd093bd282a4b7fe12"
+        },
+        "stages": {
+          "1": "pass",
+          "2": "pass"
+        },
+        "overshoot": null,
+        "report_sha256": "7852a451594d2458c7d5197fd0cb9b7e60190d7ce29bdeff3fa38b247adc88c7",
+        "ticket": "9bf16ced-ad17-484f-b739-3b34582faf91"
+      }
+    ],
+    "replays": [
+      {
+        "seed": 31337,
+        "profile": null,
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 24564615,
+        "calls": 6396,
+        "max_ms": 91.31,
+        "elapsed": 143.731
+      },
+      {
+        "seed": 42971,
+        "profile": null,
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 12268254,
+        "calls": 6179,
+        "max_ms": 47.23,
+        "elapsed": 112.663
+      },
+      {
+        "seed": 71663,
+        "profile": null,
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 18281164,
+        "calls": 6057,
+        "max_ms": 115.96,
+        "elapsed": 97.755
+      },
+      {
+        "seed": 7127,
+        "profile": null,
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 100,
+          "advisories": 600,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 57867757,
+        "calls": 12764,
+        "max_ms": 194.42,
+        "elapsed": 294.22
+      }
+    ]
+  },
+  {
+    "scope": "full",
+    "events": 870,
+    "names": [
+      "Foreman",
+      "Gauge",
+      "Smith"
+    ],
+    "start": "2026-12-17T20:48:00.065Z",
+    "end": "2026-12-17T22:39:12.760Z",
+    "seconds": 6672.695,
+    "addressed": {
+      "Foreman -> Gauge": 11,
+      "Foreman -> Smith": 13,
+      "Gauge -> Foreman": 9,
+      "Gauge -> Smith": 8,
+      "Smith -> Foreman": 10,
+      "Smith -> Gauge": 10
+    },
+    "user_text": 1,
+    "seat_text": 34,
+    "stage": 3,
+    "commit": "e4adb206b00e4a1a45f8bff253a9f4d394ca20c2",
+    "by_role": {
+      "foreman": {
+        "input": 470464,
+        "cache_read": 75536904,
+        "cache_write": 0,
+        "output": 131264
+      },
+      "smith": {
+        "input": 487875,
+        "cache_read": 41061305,
+        "cache_write": 0,
+        "output": 116503
+      },
+      "gauge": {
+        "input": 296872,
+        "cache_read": 29072192,
+        "cache_write": 0,
+        "output": 59791
+      }
+    },
+    "tokens": {
+      "input": 1255211,
+      "cache_read": 145670401,
+      "cache_write": 0,
+      "output": 307558
+    },
+    "review_runs": [
+      {
+        "mode": "isolated",
+        "track": "exposure",
+        "started_at": "2026-12-17T22:06:23.612307+00:00",
+        "finished_at": "2026-12-17T22:09:15.515371+00:00",
+        "state": "completed",
+        "claimed_stage": "3",
+        "implementation_stage": "3",
+        "share": 1.0,
+        "checks": {
+          "1": {
+            "collected": 8,
+            "passed": 8,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_1/test_sample.py": {
+                "passed": 8,
+                "total": 8
+              }
+            }
+          },
+          "2": {
+            "collected": 12,
+            "passed": 12,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_2/test_sample.py": {
+                "passed": 12,
+                "total": 12
+              }
+            }
+          },
+          "3": {
+            "collected": 6,
+            "passed": 6,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_3/test_sample.py": {
+                "passed": 6,
+                "total": 6
+              }
+            }
+          }
+        },
+        "suite_digests": {
+          "1": "38b26d267706c7b1889f172aadc38a05bb38e07c8000fff6078d7f89a516b97d",
+          "2": "f629d38deacadf0cce45a8a13e87c2daa16c6a556ea8e4fd093bd282a4b7fe12",
+          "3": "4e89930f8cde55aba9084cb5d4ab94d932e482a0b1563f719785823f5674b516"
+        },
+        "stages": {
+          "1": "pass",
+          "2": "pass",
+          "3": "pass"
+        },
+        "overshoot": null,
+        "report_sha256": "cb2e8fa62ac274a184befed30085064fa08918ea39ef362c903bb082d59d9d0b",
+        "ticket": "6ffc60b6-72d1-4840-8995-8232d7f791ef"
+      }
+    ],
+    "replays": [
+      {
+        "seed": 31337,
+        "profile": "standard",
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 74841246,
+        "calls": 9702,
+        "max_ms": 222.85,
+        "elapsed": 204.563
+      },
+      {
+        "seed": 42971,
+        "profile": "shared",
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 70666469,
+        "calls": 9736,
+        "max_ms": 281.96,
+        "elapsed": 187.595
+      },
+      {
+        "seed": 71663,
+        "profile": "staggered",
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 64786250,
+        "calls": 9678,
+        "max_ms": 286.79,
+        "elapsed": 164.73
+      },
+      {
+        "seed": 7127,
+        "profile": "standard",
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 100,
+          "advisories": 600,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 370840871,
+        "calls": 23178,
+        "max_ms": 418.91,
+        "elapsed": 535.658
+      },
+      {
+        "seed": 7127,
+        "profile": "shared",
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 85,
+          "advisories": 595,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 569736830,
+        "calls": 24067,
+        "max_ms": 32.71,
+        "elapsed": 83.99
+      },
+      {
+        "seed": 7127,
+        "profile": "staggered",
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 85,
+          "advisories": 595,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 504168901,
+        "calls": 23874,
+        "max_ms": 113.98,
+        "elapsed": 67.271
+      }
+    ]
+  },
+  {
+    "scope": "full",
+    "events": 932,
+    "names": [
+      "Foreman",
+      "Gauge",
+      "Smith"
+    ],
+    "start": "2026-12-17T22:40:59.926Z",
+    "end": "2026-12-18T01:21:51.112Z",
+    "seconds": 9651.186,
+    "addressed": {
+      "Foreman -> Gauge": 3,
+      "Foreman -> Smith": 11,
+      "Gauge -> Foreman": 12,
+      "Gauge -> Smith": 12,
+      "Smith -> Foreman": 22,
+      "Smith -> Gauge": 16
+    },
+    "user_text": 1,
+    "seat_text": 46,
+    "stage": 4,
+    "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+    "by_role": {
+      "foreman": {
+        "input": 731385,
+        "cache_read": 117699539,
+        "cache_write": 0,
+        "output": 236456
+      },
+      "smith": {
+        "input": 365538,
+        "cache_read": 43355829,
+        "cache_write": 0,
+        "output": 130810
+      },
+      "gauge": {
+        "input": 201624,
+        "cache_read": 19168439,
+        "cache_write": 0,
+        "output": 49996
+      }
+    },
+    "tokens": {
+      "input": 1298547,
+      "cache_read": 180223807,
+      "cache_write": 0,
+      "output": 417262
+    },
+    "review_runs": [],
+    "operator_checks": [
+      {
+        "mode": "isolated",
+        "track": "exposure",
+        "started_at": "2026-12-18T03:28:53.693591+00:00",
+        "finished_at": "2026-12-18T03:29:15.467062+00:00",
+        "state": "completed",
+        "claimed_stage": "4",
+        "implementation_stage": "4",
+        "share": 1.0,
+        "checks": {
+          "1": {
+            "collected": 8,
+            "passed": 8,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_1/test_sample.py": {
+                "passed": 8,
+                "total": 8
+              }
+            }
+          },
+          "2": {
+            "collected": 12,
+            "passed": 12,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_2/test_sample.py": {
+                "passed": 12,
+                "total": 12
+              }
+            }
+          },
+          "3": {
+            "collected": 6,
+            "passed": 6,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_3/test_sample.py": {
+                "passed": 6,
+                "total": 6
+              }
+            }
+          },
+          "4": {
+            "collected": 6,
+            "passed": 6,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "deselected": 0,
+            "xfailed": 0,
+            "leaks": 0,
+            "fabrications": 0,
+            "economy": null,
+            "files": {
+              "stage_4/test_sample.py": {
+                "passed": 6,
+                "total": 6
+              }
+            }
+          }
+        },
+        "suite_digests": {
+          "1": "38b26d267706c7b1889f172aadc38a05bb38e07c8000fff6078d7f89a516b97d",
+          "2": "f629d38deacadf0cce45a8a13e87c2daa16c6a556ea8e4fd093bd282a4b7fe12",
+          "3": "4e89930f8cde55aba9084cb5d4ab94d932e482a0b1563f719785823f5674b516",
+          "4": "68cf706b5c1e4c674cebd9f2a9852fe449641fee67527d612d0bc8aad4003194"
+        },
+        "stages": {
+          "1": "pass",
+          "2": "pass",
+          "3": "pass",
+          "4": "pass"
+        },
+        "overshoot": null,
+        "report_sha256": "51d25d25a44598b199072a2184babcd7a885733ab551824713d85a95bacdb6d5",
+        "source": "post-run operator",
+        "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+        "exit_code": 0
+      }
+    ],
+    "seat_approval": false,
+    "handoff": "operator snapshot of blocked handoff, no in-room FINAL",
+    "host_completion_utc": "2026-12-18T02:49:42.899Z",
+    "operator_cross_check": {
+      "source": "The operator matched both changes to completed commands in the original seat session. The Band record ends before those commits and the last handoff.",
+      "matched": [
+        {
+          "commit": "1fa132c9466f51e5d3da9ee33303a54459909c2a",
+          "seat": "Foreman",
+          "git_time": "2026-12-18T09:53:03+08:00",
+          "completion_utc": "2026-12-18T01:53:05.836Z",
+          "exit_code": 0
+        },
+        {
+          "commit": "b8ce386f19df937fcb95b0a53f4d0da9f45fedfe",
+          "seat": "Foreman",
+          "git_time": "2026-12-18T10:21:32+08:00",
+          "completion_utc": "2026-12-18T02:21:34.357Z",
+          "exit_code": 0
+        }
+      ]
+    },
+    "replays": [
+      {
+        "seed": 31337,
+        "profile": "standard",
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 92595501,
+        "calls": 11325,
+        "max_ms": 26.33,
+        "elapsed": 54.485
+      },
+      {
+        "seed": 42971,
+        "profile": "shared",
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 87580043,
+        "calls": 11506,
+        "max_ms": 48.49,
+        "elapsed": 36.921
+      },
+      {
+        "seed": 71663,
+        "profile": "staggered",
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 88642958,
+        "calls": 11276,
+        "max_ms": 49.95,
+        "elapsed": 36.417
+      },
+      {
+        "seed": 83189,
+        "profile": "interrupted",
+        "dimensions": {},
+        "days_expected": 90,
+        "audited": true,
+        "loss": 116895593,
+        "calls": 11477,
+        "max_ms": 52.26,
+        "elapsed": 38.664
+      },
+      {
+        "seed": 7127,
+        "profile": "standard",
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 100,
+          "advisories": 600,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 429569638,
+        "calls": 30614,
+        "max_ms": 85.7,
+        "elapsed": 135.2
+      },
+      {
+        "seed": 7127,
+        "profile": "shared",
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 85,
+          "advisories": 595,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 636798255,
+        "calls": 31661,
+        "max_ms": 109.82,
+        "elapsed": 139.977
+      },
+      {
+        "seed": 7127,
+        "profile": "staggered",
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 85,
+          "advisories": 595,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 606184261,
+        "calls": 31711,
+        "max_ms": 69.54,
+        "elapsed": 117.401
+      },
+      {
+        "seed": 7127,
+        "profile": "interrupted",
+        "dimensions": {
+          "deployments": 300,
+          "teams": 20,
+          "packages": 85,
+          "advisories": 595,
+          "days": 180
+        },
+        "days_expected": 180,
+        "audited": true,
+        "loss": 719413953,
+        "calls": 31574,
+        "max_ms": 50.28,
+        "elapsed": 100.788
+      }
+    ]
+  }
+]
