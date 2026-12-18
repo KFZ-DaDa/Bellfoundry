@@ -70,6 +70,7 @@ class Releases:
         self.group_ids = {}
         self.versions = []
         self.refs = {}
+        self._spelling = {}
         self._alias_ids = {}
         self._scan_items = {}
         self._scan_readers = {}
@@ -82,6 +83,7 @@ class Releases:
         if ref > _REFERENCE:
             raise ValueError("release reference out of range")
         self.refs[name, key] = ref
+        self._spelling[name[0], name[1], version] = ref
         item = {"ecosystem": name[0], "package": name[1], "version": version}
         self.items.append(item)
         self.names.append(name)
@@ -152,9 +154,8 @@ class Releases:
         # of long names in every completed response.
         pairs = []
         for item in upgrades:
-            name = package_id(item)
-            ref = self.refs[name, version_key(item["version"], name[0])]
-            if item["version"] != self.items[ref]["version"]:
+            ref = self._spelling.get((item["ecosystem"], item["package"], item["version"]))
+            if ref is None:
                 raise ValueError("planner must use released spelling")
             pairs.extend((self.dep_refs[item["deployment_id"]], ref))
         return pack(f">{len(pairs)}H", *pairs)

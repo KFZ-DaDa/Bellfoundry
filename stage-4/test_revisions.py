@@ -9,7 +9,7 @@ import unittest
 import zlib
 
 from server import Service
-from storage import Archive, encode
+from storage import Archive, encode, encode_page
 from test_server import RESET
 
 
@@ -255,6 +255,23 @@ class Revisions(unittest.TestCase):
                 corrupt.append(record)
             self.write("/_test/import", json.loads(corrupt.export()), status=422)
             self.assertEqual(self.read("/_test/export"), snapshot)
+
+    def test_dense_exposure_pages_preserve_every_wire_field(self):
+        for diversity in (1, 2, 7, 137):
+            rows = []
+            for index in range(500):
+                group = index // 250
+                variant = 0 if index < 30 else index % diversity
+                rows.append({
+                    "deployment_id": f"d{group}", "ecosystem": "wren", "package": "lib",
+                    "advisory_id": f"a{index:03}", "version": f"1.0.{group}+local",
+                    "opened_day": variant, "fix_by": variant + 7, "via": [f"app-{group}"],
+                    "exploited": bool(variant % 2), "overdue": variant % 6 == 2,
+                    "accepted_until": None if variant % 3 else 199 + variant,
+                })
+            for more in (False, True):
+                page = {"exposures": rows, "has_more": more}
+                self.assertEqual(encode_page(page), encode(page))
 
     def test_shared_clean_day_separates_openings_after_late_replacements(self):
         dep, = RESET["deployments"]

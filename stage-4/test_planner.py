@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 
 from domain import Domain, version_key
-from planner import (_Bids, _Catalog, _Waivers, _eligible, _factor, _forecast, _intervals,
+from planner import (_Bids, _Catalog, _Openings, _Waivers, _eligible, _factor, _forecast, _intervals,
                      _pack, _profits, _total, _unpack, choose)
 from solver import accepted_pairs, exempt_masks
 
@@ -324,6 +324,40 @@ class PlannerTests(unittest.TestCase):
                     gain = _profits(cat, i, 1 << 2, state.exposures[did], day, gap,
                                     _factor(criticality, 11, gap), simple.get(did))
                     self.assertEqual(bids.savings[k], gain[2])
+
+    def test_grouped_opening_prices_match_exact_dates_after_revisions(self):
+        deployments = [{"deployment_id": str(i), "team_id": "t", "criticality": i % 5 + 1,
+                        "windows": [0, 4] if i % 4 else [0]} for i in range(48)]
+        state = Domain({"deployments": deployments, "teams": [{"team_id": "t", "token": "team"}],
+                        "ops_token": "o", "feed_token": "f", "scanner_token": "s"})
+        name = ("wren", "p")
+        for j in range(5):
+            state.apply("releases", None, {"ecosystem": name[0], "package": "p",
+                                           "version": _v(j), "day": 0}, None)
+        for i, (lo, hi) in enumerate(((0, 3), (0, 1), (2, 5))):
+            issue = _advisory(i, [(lo, hi)], 94 - i * 5, name=name)
+            state.apply("advisories", None, dict(issue, day=0), None)
+
+        def scan(did, day, rank):
+            item = {"package": "p", "ecosystem": name[0], "version": _v(rank)}
+            state.apply("scans", did, {"day": day, "packages": [item]}, None)
+
+        for i in range(48):
+            scan(str(i), 3, i % 3)
+        state.apply("amendments", "1", {"day": 6, "ranges": [
+            {"introduced": None, "fixed": _v(2)}]}, None)
+        for i in range(0, 48, 5):
+            scan(str(i), 1, 0)
+        scans = {did: d["last_scan_day"] for did, d in state.deployments.items()}
+        for day in (7, 14, 35):
+            catalogs, jobs, _ = _eligible(state, day)
+            opening = _Openings(state.history)
+            self.assertIn("3", opening.uniform)
+            self.assertNotIn("1", opening.uniform)
+            grouped = _Bids(catalogs[name], jobs[name], opening, day, 11, scans)
+            exact = _Bids(catalogs[name], jobs[name], state.exposures, day, 11, scans)
+            self.assertEqual((grouped.winners, grouped.savings, list(grouped.offers())),
+                             (exact.winners, exact.savings, list(exact.offers())))
 
     def test_reporting_delay_affects_prediction_only(self):
         p, q = ("plain", "left"), ("plain", "right")

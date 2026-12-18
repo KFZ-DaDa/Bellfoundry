@@ -17,11 +17,33 @@ def encode(value):
     return _canonical.encode(value).encode()
 
 
+_page_fields = itemgetter("deployment_id", "ecosystem", "package", "accepted_until",
+                          "exploited", "fix_by", "opened_day", "overdue")
+
+
 def encode_page(page):
     """Reuse encoded roots for advisories on the same installed package."""
     rows = page["exposures"]
     if len(rows) < 50:
         return encode(page)
+    # Within one read, version and via are fixed by the deployment and
+    # package. When status and dates also match, only the advisory ID varies.
+    uniform = len(set(map(_page_fields, rows[:24]))) <= 3
+    if uniform and len(set(fields := list(map(_page_fields, rows)))) <= len(rows) // 12:
+        out = [b'{"exposures":[']
+        shared = {}
+        for key, row in zip(fields, rows):
+            pair = shared.get(key)
+            if pair is None:
+                fixed = row.copy()
+                until = fixed.pop("accepted_until")
+                del fixed["advisory_id"]
+                prefix = b'{"accepted_until":' + encode(until) + b',"advisory_id":'
+                suffix = b',' + encode(fixed)[1:] + b','
+                pair = shared[key] = prefix, suffix
+            out.extend((pair[0], quote_json(row["advisory_id"]).encode(), pair[1]))
+        out[-1] = out[-1][:-1] + b'],"has_more":' + encode(page["has_more"]) + b'}'
+        return b"".join(out)
     keys = list(map(itemgetter("deployment_id", "ecosystem", "package"), rows))
     if len(set(keys)) * 3 > len(rows):
         return encode(page)

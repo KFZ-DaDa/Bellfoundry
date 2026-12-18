@@ -233,6 +233,29 @@ class _Waivers(dict):
                 self[did], self.exempt[did], self.local[did] = pairs, ignored, lines
 
 
+class _Openings(dict):
+    """Get opening dates lazily and recognize uniform deployment cohorts.
+
+    If every active advisory opened at the latest event, one date prices
+    every retained exposure for that deployment. Otherwise ask the history
+    for individual dates only where a deadline can affect the bid.
+    """
+
+    def __init__(self, history):
+        super().__init__()
+        self.history = history
+        self.uniform = {}
+        for did, log in history.by_deployment.items():
+            if log.events:
+                last = log.events[-1]
+                if last.started == last.active:
+                    self.uniform[did] = last.day
+
+    def __missing__(self, did):
+        row = self[did] = self.history.current(did)
+        return row
+
+
 class _Bids:
     """Simultaneously price a destination for all installations of a package."""
 
@@ -333,7 +356,8 @@ class _Bids:
         # For every advisory, sweep the extra cost of retaining it over its
         # disjoint ranges. The vector is zero where it isn't already open.
         changes = [0] * (len(cat.text) + 1)
-        rows = [(k, exposures[did], gap, factor << _SHIFT, scans[did] if scans else day)
+        uniform = exposures.uniform if isinstance(exposures, _Openings) else {}
+        rows = [(k, did, gap, factor << _SHIFT, scans[did] if scans else day)
                 for k, ((_, did, gap, _), factor) in enumerate(zip(self.jobs, factors))]
         deadlines = {}
         prefix = None
@@ -344,10 +368,9 @@ class _Bids:
                 # a uniform bias and remove it before summing the sweep.
                 bias = 1 << (_BITS - 2)
                 delta, source_delta = [], []
-                for k, row, gap, factor, _ in rows:
-                    did = self.jobs[k][1]
+                for k, did, gap, factor, _ in rows:
                     until = accepted.get(did, {}).get(aid)
-                    start = row.get(aid)
+                    start = exposures[did].get(aid)
                     value = _correction(start, life, weight, until, day, gap, factor)
                     delta.append(bias + value)
                     source_delta.append(bias + value if start is not None else bias)
@@ -366,11 +389,17 @@ class _Bids:
             key = life, published < cutoff
             if key not in deadlines:
                 guaranteed, uncertain = [0] * self.n, []
-                for k, row, gap, factor, scanned in rows:
+                for k, did, gap, factor, scanned in rows:
                     if scanned < cutoff and published < cutoff:
                         guaranteed[k] = scales[k]
+                    elif did in uniform:
+                        # Intersect this price with the source ranges below.
+                        # The date is exact even after a late correction.
+                        late = cutoff + gap - 1 - uniform[did]
+                        if late > 0:
+                            guaranteed[k] = scales[k] if late >= gap else late * factor
                     else:
-                        uncertain.append((k, row, gap, factor))
+                        uncertain.append((k, exposures[did], gap, factor))
                 deadlines[key] = _pack(guaranteed), uncertain
             guaranteed, uncertain = deadlines[key]
             extra = 0
@@ -1053,8 +1082,16 @@ def _compatible(domain, catalogs, selected):
     by_site = defaultdict(dict)
     for (did, p), j in selected.items():
         by_site[did][p] = catalogs[p].keys[j]
+    checked = set()
     for did, changes in by_site.items():
         packages = domain.deployments[did]["packages"]
+        if len(changes) == len(packages):
+            # A complete rollout has the same incoming and outgoing
+            # constraints wherever its final package set is identical.
+            fingerprint = tuple(changes.items())
+            if fingerprint in checked:
+                continue
+            checked.add(fingerprint)
         for p, v in packages.items():
             requirements = domain.requirements.get(p)
             if not requirements:
@@ -1251,7 +1288,9 @@ def _plan(domain, day, slots, *, likelihood=1, windows=True, prevent=False, matu
                     for p, work in jobs.items() for _, d, _, _ in work}
     else:
         scans = {did: dep.get("last_scan_day", day) for did, dep in domain.deployments.items()}
-        groups = {name: _Bids(catalogs[name], work, domain.exposures, day, urgency, scans, accepted)
+        history = getattr(domain, "history", None)
+        openings = _Openings(history) if hasattr(history, "by_deployment") else domain.exposures
+        groups = {name: _Bids(catalogs[name], work, openings, day, urgency, scans, accepted)
                   for name, work in jobs.items()}
         selected, used = _allocate(groups, slots)
         if len(used) < slots:
