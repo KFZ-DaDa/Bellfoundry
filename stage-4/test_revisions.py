@@ -273,6 +273,39 @@ class Revisions(unittest.TestCase):
                 page = {"exposures": rows, "has_more": more}
                 self.assertEqual(encode_page(page), encode(page))
 
+    def test_reused_inventory_refreshes_masks_at_each_same_day_change(self):
+        dep, = RESET["deployments"]
+        self.write("/_test/reset", dict(RESET, deployments=[dep, dict(dep, deployment_id="e")]),
+                   status=204)
+        item = {"ecosystem": "heron", "package": "p", "version": "1"}
+        self.write("/releases", dict(item, day=0))
+        affected = [{"introduced": None, "fixed": "2"}]
+        clear = [{"introduced": "2", "fixed": None}]
+        self.write("/advisories", {"advisory_id": "a", "day": 0, "severity": 85,
+                                   "package": "p", "ecosystem": "heron",
+                                   "ranges": affected, "likelihood": 20})
+        self.write("/plans", {"day": 0, "slots": 0}, "o")
+        packages = [dict(item, version="1.0")]
+        expected = {}
+        for day in range(9):
+            for ranges in (clear, affected):
+                self.write("/advisories/a/amendments", {"day": day, "ranges": ranges}, status=200)
+                for did in ("d", "e"):
+                    self.write(f"/deployments/{did}/scans", {"day": day, "packages": packages},
+                               "s", 200)
+                    self.write("/acceptances", {"day": day, "until": day,
+                                                "deployment_id": did, "advisory_id": "a"},
+                               "o", 201 if ranges == affected else 409)
+            page = f"/exposures?as_of={day}&known={day}"
+            expected[page] = self.read(page)
+            self.assertEqual([row["opened_day"] for row in expected[page]["exposures"]], [day, day])
+        self.write("/deployments/e/scans", {"day": 6, "packages": []}, "s", 200)
+        self.transfer()
+        for query, answer in expected.items():
+            self.assertEqual(self.read(query), answer)
+        amended = self.read("/exposures?as_of=6")["exposures"]
+        self.assertEqual([row["deployment_id"] for row in amended], ["d"])
+
     def test_shared_clean_day_separates_openings_after_late_replacements(self):
         dep, = RESET["deployments"]
         self.write("/_test/reset", dict(RESET, deployments=[dep, dict(dep, deployment_id="e")]),

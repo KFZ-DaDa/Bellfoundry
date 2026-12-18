@@ -279,6 +279,8 @@ class _Observation:
     installed: tuple
     active: int | None = None
     scan: _Scan | None = None
+    view: tuple | None = None
+    revision: int = -1
 
     def coverage(self, masks):
         if self.active is None:
@@ -302,6 +304,7 @@ class Recovery:
         self.stage = 1
         self.last_day = (b"0", 0)
         self._catalog_valid = False
+        self._revision = 0
         self._since_change = 0
         self._scans = {}
         self._pending = {}
@@ -429,6 +432,9 @@ class Recovery:
 
         dep = domain.deployments[did]
         if not late and self._catalog_valid:
+            if cached.revision != self._revision:
+                cached.revision = self._revision
+                cached.scan = cached.active = None
             prior = self._pending.get(did)
             if prior is not None:
                 # No coverage change or backfill can intervene without
@@ -485,12 +491,14 @@ class Recovery:
                     # moment, so no prior opening needs to be linked.
                     scan = _Scan(day, snapshot, len(history._changes))
                     clean = _Event(day, scan, 0, 0, 0, None)
-                packages = dict(snapshot)
-                refs = self.installed[site]
-                if len(refs) > 1:
-                    keys = dict(itemgetter(*refs)(self._semantic))
-                else:
-                    keys = dict([self._semantic[refs[0]]]) if refs else {}
+                if item.view is None:
+                    refs = item.installed
+                    if len(refs) > 1:
+                        keys = dict(itemgetter(*refs)(self._semantic))
+                    else:
+                        keys = dict([self._semantic[refs[0]]]) if refs else {}
+                    item.view = dict(snapshot), keys
+                packages, keys = item.view
             events = history.by_deployment[site].events
             if clean is not None and (not events or events[-1].day < day):
                 events.append(clean)
@@ -526,15 +534,16 @@ class Recovery:
         self._catalog_valid = False
         self._since_change = 0
         # Decoded package names, spellings and release positions are
-        # immutable. Retain them for late scans. The next range sweep
-        # resets cached masks before an on-time scan can use one.
+        # immutable. Keep their decoded maps across coverage changes.
+        # On-time scans refresh their masks on the first use of a new
+        # revision. Late scans always consult historical range data.
 
     def _coverage(self):
         if self._catalog_valid:
             return
         self._catalog_valid = True
-        self._scans.clear()
         book, domain = self.book, self.domain
+        self._revision = len(domain.history._changes)
         count = len(self._masks)
         if count < len(book.items):
             added = len(book.items) - count
