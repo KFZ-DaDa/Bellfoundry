@@ -193,7 +193,13 @@ interfaces. Use one process per database.
 The server serializes state changes. It commits each command to SQLite in
 WAL mode with full synchronization before replying. A reset or validated
 import replaces the history in one transaction. Recovery rebuilds the index
-and rechecks stored plans at their original point in time.
+and rechecks stored plans at their original point in time. For each
+successful acceptance, it verifies the deployment, caller, advisory,
+exposure and dates before restoring the interval. The service reconstructs
+the original reply from that request, even after a renewal or withdrawal.
+Repeated rollout selections share their stored targets. Recovery rechecks
+each plan against the actual scans, windows, freezes, releases, dependency
+rules, accepted risks and slot budget at that point.
 
 To migrate from stage 3, 2 or 1, call `GET /_test/export` on the old
 service. Post that JSON to `/_test/import` on the new service with a fresh
@@ -278,6 +284,7 @@ python -B check_limits.py --dense --days 180
 python -B check_limits.py --days 180 --pooled
 python -B check_recovery.py --days 180 --sites 300
 python -B check_recovery.py --days 180 --sites 300 --revisions
+python -B check_recovery.py --days 180 --sites 300 --revisions --acceptances
 python -B check_history.py --days 180
 python -B check_history.py --days 180 --late
 python -B check_history.py --parallel
@@ -290,9 +297,8 @@ matched synthetic quarters. It compares the published starting policy,
 immediate risk reduction and the service. Add `--variants` for preventive
 updates and newest ties. Use `--forecast` to compare conservative,
 expiry-aware, high-likelihood and two adaptive forecasts. The revision
-scenarios include combinations of
-late exploitation flags, scan backfills, failed rollouts, acceptances,
-withdrawals and amendments. They compute loss from dated summaries after
+scenarios include combinations of late exploitation flags, scan backfills,
+failed rollouts, acceptances, withdrawals and amendments. They compute loss from dated summaries after
 all scheduled corrections arrive. External events and failed deployment
 draws are matched across policies. The actual open pairs can differ.
 To focus on cases with dependencies, add
@@ -318,7 +324,9 @@ archive equality. The separate recovery benchmark builds a valid dense
 archive directly to isolate the time spent importing it. It checks exact
 re-export, dated summaries and scan replies. Add `--revisions` to amend
 a range, accept risk and backfill an earlier scan each day. It reports
-both wall and CPU time with in-memory SQLite. Use the multi-day planning check to include the
+both wall and CPU time with in-memory SQLite. Add `--acceptances` to start
+with all 180,000 pairs covered and check 4,500 acceptance retries alongside
+the original scan replies. Use the multi-day planning check to include the
 complete write path, spelling aliases, a disk-backed import and a restart.
 
 The history check compares saved end-of-day responses

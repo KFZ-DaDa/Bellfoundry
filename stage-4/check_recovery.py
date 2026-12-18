@@ -15,7 +15,7 @@ from server import Service
 from storage import Archive, BEGIN_STAGE_2, BEGIN_STAGE_3, BEGIN_STAGE_4, encode
 
 
-def fixture(days, count, revisions=False):
+def fixture(days, count, revisions=False, acceptances=False):
     randomizer = random.Random(307)
     names = [f"pkg-{p}" for p in range(30)]
     sites = [f"d{i}" for i in range(count)]
@@ -46,6 +46,15 @@ def fixture(days, count, revisions=False):
     targets = b"".join(pair.pack(i, ref) for i in range(count) for ref in clean).hex()
     clean_scan = inventory.pack(*clean).hex()
     earlier_scan = inventory.pack(*offsets).hex()
+    if acceptances:
+        # The bottom release of each line matches all twenty advisories
+        # on that package. Approve all 600 pairs per deployment
+        # before the normal daily rollouts, alternating ops and team keys.
+        for did in sites:
+            book.append(f"S{did} 0 {earlier_scan} original-{did}".encode())
+            for a in range(600):
+                who = "t" if a % 2 else ""
+                book.append(f"A{who}/{did} a{a} 0/{a % 17} accept-{did}-{a}".encode())
     for day in range(days):
         if revisions:
             # Change a range without changing the admissibility of the
@@ -59,18 +68,22 @@ def fixture(days, count, revisions=False):
             refs = inventory.pack(*(offset + randomizer.randrange(7) for offset in offsets)).hex()
             book.append(f"S{did} {day} {refs} first-{day}-{did}".encode())
         if revisions:
-            acceptance = {"day": day, "until": day + 3, "deployment_id": sites[day % count],
-                          "advisory_id": "a0"}
-            book.append(encode(["acceptances", "t", f"waiver-{day}", acceptance]))
-        book.append(encode(["plan", None, f"p{day}", {"day": day, "slots": 1000}, targets]))
+            book.append(f"At/{sites[day % count]} a0 {day}/{day + 3} waiver-{day}".encode())
+        # The deployments start each day below the same clean targets.
+        # The first plan defines the rollout and later plans refer to it.
+        payload = targets if day == 0 else 0
+        book.append(encode(["plan", None, f"p{day}", {"day": day, "slots": 1000}, payload]))
         for did in sites:
             book.append(f"S{did} {day} {clean_scan} last-{day}-{did}".encode())
     return book.export()
 
 
-def check(days, count, revisions=False):
-    document = fixture(days, count, revisions)
+def check(days, count, revisions=False, acceptances=False):
+    document = fixture(days, count, revisions, acceptances)
     scans = count * days * 2 + (days - 1 if revisions else 0)
+    if acceptances:
+        scans += count
+        print(f"{count * 600:,} initial acceptances", flush=True)
     print(f"{days} days, {scans} scans, {len(document)} bytes", flush=True)
     api = Service(":memory:")
     try:
@@ -90,6 +103,18 @@ def check(days, count, revisions=False):
                         for p in range(30)]
             assert api.handle("POST", "/deployments/d0/scans", "Bearer s", f"last-{d}-d0",
                               encode({"day": d, "packages": expected}))[0] == 200
+        if acceptances:
+            sampled = 0
+            for i in range(count):
+                for a in range(0, 600, 41):
+                    auth = "Bearer t" if a % 2 else "Bearer o"
+                    body = {"deployment_id": f"d{i}", "advisory_id": f"a{a}", "until": a % 17}
+                    reply = api.handle("POST", "/acceptances", auth, f"accept-d{i}-{a}",
+                                       encode(dict(body, day=0)))
+                    assert reply == (201, encode({"acceptance": {**body, "from": 0}}))
+                    sampled += 1
+            print(f"Verified {sampled:,} original acceptance replies.")
+        assert api.handle("GET", "/_test/export") == (200, document)
         print("Verified original archive, dated summaries and scan retries.")
     finally:
         api.journal.close()
@@ -101,7 +126,9 @@ if __name__ == "__main__":
     parser.add_argument("--sites", type=int, default=300)
     parser.add_argument("--revisions", action="store_true",
                         help="also amend coverage, accept risk and correct earlier scans")
+    parser.add_argument("--acceptances", action="store_true",
+                        help="start with every deployment accepting every advisory")
     args = parser.parse_args()
     if not 1 <= args.days <= 180 or not 1 <= args.sites <= 300:
         parser.error("supply 1–180 days and 1–300 sites")
-    check(args.days, args.sites, args.revisions)
+    check(args.days, args.sites, args.revisions, args.acceptances)

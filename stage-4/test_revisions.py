@@ -256,6 +256,125 @@ class Revisions(unittest.TestCase):
             self.write("/_test/import", json.loads(corrupt.export()), status=422)
             self.assertEqual(self.read("/_test/export"), snapshot)
 
+    def test_shared_clean_day_separates_openings_after_late_replacements(self):
+        dep, = RESET["deployments"]
+        self.write("/_test/reset", dict(RESET, deployments=[dep, dict(dep, deployment_id="e")]),
+                   status=204)
+        exposed = {"package": "p", "version": "1.0.0"}
+        clean = dict(exposed, version="2.0.0")
+        for item in (exposed, clean):
+            self.write("/releases", dict(item, day=0))
+        issue = {"advisory_id": "a", "package": "p", "day": 0,
+                 "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                 "severity": 98, "likelihood": 0}
+        self.write("/advisories", issue)
+        self.write("/plans", {"day": 0, "slots": 0}, "o")
+
+        def scan(did, day, package):
+            self.write(f"/deployments/{did}/scans", {"day": day, "packages": [package]}, "s", 200)
+
+        for day, version in ((0, exposed), (2, clean)):
+            for did in ("d", "e"):
+                scan(did, day, version)
+        self.write("/advisories", dict(issue, advisory_id="q", day=2, package="other"))
+        for did in ("d", "e"):
+            scan(did, 3, exposed)
+        scan("d", 2, exposed)
+        scan("e", 1, clean)
+
+        def check():
+            def openings(query):
+                return [(r["deployment_id"], r["opened_day"])
+                        for r in self.read("/exposures" + query)["exposures"]]
+            self.assertEqual(openings("?as_of=1&known=2"), [("d", 0), ("e", 0)])
+            self.assertEqual(openings("?as_of=1"), [("d", 0)])
+            self.assertEqual(openings("?as_of=2&known=2"), [])
+            self.assertEqual(openings("?as_of=2"), [("d", 2)])
+            self.assertEqual(openings(""), [("d", 2), ("e", 3)])
+
+        check()
+        self.transfer()
+        check()
+        scan("d", 3, clean)
+        self.assertEqual(self.read("/deployments/e")["deployment"]["packages"][0]["version"],
+                         exposed["version"])
+
+    def test_repeated_rollouts_validate_references_and_new_plan_constraints(self):
+        item = {"package": "p", "version": "1.0.0"}
+        for version in ("1.0.0", "2.0.0"):
+            self.write("/releases", dict(item, version=version, day=0))
+        self.write("/deployments/d/scans", {"day": 0, "packages": [item]}, "s", 200)
+        self.write("/advisories", {"day": 0, "advisory_id": "a", "package": "p",
+                                   "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                                   "severity": 90, "likelihood": 0})
+        for day in (0, 7):
+            plan = self.write("/plans", {"day": day, "slots": 1}, "o")["plan"]
+            self.assertEqual(plan["upgrades"], [dict(item, deployment_id="d", ecosystem="plain",
+                                                    version="2.0.0")])
+        self.transfer()
+        self.write("/plans", {"day": 14, "slots": 1}, "o")
+        self.transfer()
+        snapshot = self.read("/_test/export")
+        rows = list(Archive.unpack(snapshot))
+        self.assertEqual([json.loads(r)[4] for r in rows[-3:]], ["00000001", 0, 0])
+
+        def reject(prefix, day=21, slots=1, ref=0):
+            forged = Archive()
+            for row in prefix:
+                forged.append(row)
+            forged.append(encode(["plan", None, "extra", {"day": day, "slots": slots}, ref]))
+            self.write("/_test/import", json.loads(forged.export()), status=422)
+            self.assertEqual(self.read("/_test/export"), snapshot)
+
+        reject(rows[:-3])                   # Forward reference
+        for invalid in (1, -1, False, None):
+            reject(rows, ref=invalid)
+        reject(rows, slots=0)               # Budget changed
+        reject(rows, day=15)                # Window closed
+        reject(rows + [b"Sd 15 0001 newer"])  # Already installed
+        reject(rows + [encode(["yanks", None, "yank", dict(item, day=15, version="2.0.0")])])
+
+    def test_acceptance_receipts_check_original_state_and_caller(self):
+        self.write("/_test/reset", dict(RESET, teams=RESET["teams"] + [
+            {"team_id": "other", "token": "x"}]), status=204)
+        item = {"package": "p", "version": "1.0.0"}
+        self.write("/releases", dict(item, day=0))
+        self.write("/advisories", {"day": 0, "advisory_id": "a", "package": "p",
+                                   "ranges": [{"introduced": None, "fixed": None}],
+                                   "severity": 90, "likelihood": 0})
+        body = {"day": 0, "until": 0, "deployment_id": "d", "advisory_id": "a"}
+        self.write("/acceptances", body, "t", 409, key="early")
+        self.write("/deployments/d/scans", {"day": 0, "packages": [item]}, "s", 200)
+        key = "combined key \t\xff"
+        self.write("/acceptances", body, "t", key=key)
+        self.write("/acceptances", dict(body, until=8), "o", key=key)
+        self.write("/acceptances", dict(body, until=2), "t", 409, key=key)
+        self.write("/plans", {"day": 0, "slots": 0}, "o", 409, key=key)
+        self.write("/acceptances", dict(body, day=2, until=3), "t", key="next")
+        self.assertEqual(self.read("/exposures")["exposures"][0]["accepted_until"], 8)
+        self.transfer()
+
+        def reject(rows):
+            forged = Archive()
+            for row in rows:
+                forged.append(row)
+            self.write("/_test/import", json.loads(forged.export()), status=422)
+            self.assertEqual(self.read("/_test/export"), snapshot)
+
+        snapshot = self.read("/_test/export")
+        records = list(Archive.unpack(snapshot))
+        for row in (b"At/d a 2/2 next", b"At/d a 2/2 early", b"At/d a 2/2 ",
+                    b"At/d a 2/2  bad", b"At/d a 2/2 bad ", b"At/d a 2/2",
+                    b"Aother/d a 2/2 foreign", b"Aunknown/d a 2/2 unknown",
+                    b"At/missing a 2/2 missing", b"At/d missing 2/2 missing",
+                    b"A/d a 1/3 stale", b"A/d a 2/1 inverted", b"At/d a 02/2 pad",
+                    b"At/d a 2/+2 sign", b"At/d a 2/-1 negative"):
+            with self.subTest(row=row):
+                reject([*records, row])
+        before_scan = next(i for i, row in enumerate(records) if row.startswith(b"S"))
+        reject([*records[:before_scan], b"At/d a 0/0 not-exposed", *records[before_scan:]])
+        reject([*records[:3], b"A/d a 0/0 before-four", *records[3:]])
+
     def test_reject_inconsistent_stage_or_backfill_with_valid_checksum(self):
         old = [encode(RESET), b"!2", b"!3", b"Sd 15  first"]
         for tail in ([b"Sd 14  backwards"], [b"!4"], [b"!13"],

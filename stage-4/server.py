@@ -76,6 +76,7 @@ def parse(raw):
 
 
 _header = re.compile(r"(?![ \t])[\t\x20-\x7e\x80-\xff]{1,200}(?<![ \t])")
+_wire_header = re.compile(_header.pattern.encode("ascii"))
 _encoded_token = re.compile(r"(?:[\x21-\x24\x26-\x7e]|%[0-9A-Fa-f]{2})+")
 
 
@@ -100,6 +101,23 @@ def _legacy_result(result):
         del item["ecosystem"]
 
 
+# A successful acceptance is fully determined by the caller and four
+# validated fields. Keep its request as the receipt and expand on retry.
+# Refusals stay in the regular command stream with their original errors.
+def _acceptance_record(team, key, body):
+    # All IDs are ASCII without spaces. Empty caller means operations.
+    # The final field is the complete header, which may contain spaces.
+    return (f"A{team or ''}/{body['deployment_id']} {body['advisory_id']} "
+            f"{body['day']}/{body['until']} {key}").encode("latin1")
+
+
+def _acceptance_reply(body):
+    return 201, encode({"acceptance": {
+        "deployment_id": body["deployment_id"], "advisory_id": body["advisory_id"],
+        "from": body["day"], "until": body["until"],
+    }})
+
+
 class Session:
     """A reset plus the ordered commands needed to reproduce all replies."""
 
@@ -108,6 +126,7 @@ class Session:
         self.replies = {(role, None): {} for role in ("feed", "scanner", "ops")}
         deployments = reset["deployments"] if reset is not None else ()
         self.book = Releases(d["deployment_id"] for d in deployments)
+        self._rollouts, self._rollout_ids = [], {}
         self.archive = Archive()
         if reset is not None:
             self.archive.append(encode(reset))
@@ -117,6 +136,16 @@ class Session:
             for team in reset["teams"]:
                 self.replies["team", team["team_id"]] = {}
             self.domain = Domain(reset)
+
+    def _rollout(self, packed):
+        """Intern distinct stage 4 rollout payloads in first-use order."""
+        if not packed:
+            return None
+        index = self._rollout_ids.setdefault(packed, len(self._rollouts))
+        if index == len(self._rollouts):
+            self._rollouts.append(packed)
+            return None
+        return index
 
     def execute(self, op, ident, key, body, *, recovery=None, targets=None):
         if op == "amendments":
@@ -138,8 +167,14 @@ class Session:
         if caller not in self.replies:
             raise ValueError("unknown principal")
         receipts = self.replies[caller]
-        previous = receipts.get(key)
+        wire_key = key.encode("latin1")
+        previous = receipts.get(wire_key)
         if previous is not None:
+            if isinstance(previous, bytes):  # Successful acceptance
+                if (not recovery and op == "acceptances"
+                        and previous == _acceptance_record(ident, key, body)):
+                    return _acceptance_reply(body), None
+                raise Problem(409, "idempotency_key_reuse")
             saved, receipt = previous
             if isinstance(receipt, ScanReceipt):
                 if not recovery and op == "scans" and self.book.matches(saved, ident, body):
@@ -168,7 +203,15 @@ class Session:
             policy = choose
             if recovery and op == "plans":
                 def policy(domain, day, slots):
-                    return recovery.plan(day, slots, targets)
+                    # A repeated rollout may be the result of a failed
+                    # upgrade. Only its bytes are shared. Recheck the plan
+                    # against this day's actual installation and budget.
+                    selection = targets
+                    if type(targets) is int:
+                        if recovery.stage != 4 or not 0 <= targets < len(self._rollouts):
+                            raise ValueError("unknown rollout")
+                        selection = self._rollouts[targets].hex()
+                    return recovery.plan(day, slots, selection)
             status, result = self.domain.apply(op, ident, body, policy)
             if op == "releases":
                 self.book.add(body)
@@ -180,8 +223,10 @@ class Session:
                     recovery.invalidate_catalog(op, ident, body)
             if recovery and op == "plans":
                 packed = result["plan"]["upgrades"]
-                receipts[key] = encode((op, ident, key, body)), PlanReceipt(packed, legacy)
-                if legacy:
+                receipts[wire_key] = encode((op, ident, key, body)), PlanReceipt(packed, legacy)
+                if recovery.stage == 4:
+                    self._rollout(packed)
+                if legacy or type(targets) is int:
                     return None, encode(("plan", None, key, body, targets))
                 # plan() checked the last field as canonical lowercase hex.
                 # It can be much larger than the remainder of the command.
@@ -196,17 +241,22 @@ class Session:
             reply = status, encode(result)
         except Problem as exc:
             reply = failure(exc)
-        if op == "scans" and reply[0] == 200:
+        if op == "acceptances" and reply[0] == 201 and not recovery:
+            command = _acceptance_record(ident, key, body)
+            receipts[wire_key] = command
+        elif op == "scans" and reply[0] == 200:
             command = self.book.scan(ident, key, body)
-            receipts[key] = command, ScanReceipt(self.domain.deployments[ident], body["day"])
+            receipts[wire_key] = command, ScanReceipt(self.domain.deployments[ident], body["day"])
         else:
             command = encode((op, ident, key, body))
             if op == "plans" and reply[0] == 201:
                 packed = self.book.plan(result["plan"]["upgrades"])
-                receipts[key] = command, PlanReceipt(packed, False)
-                command = encode(("plan", None, key, body, packed.hex()))
+                receipts[wire_key] = command, PlanReceipt(packed, False)
+                prior = self._rollout(packed)
+                payload = packed.hex() if prior is None else prior
+                command = encode(("plan", None, key, body, payload))
             else:
-                receipts[key] = command, reply
+                receipts[wire_key] = command, reply
         if not recovery:
             self.archive.append(command)
         return reply, command
@@ -237,16 +287,36 @@ class Session:
         recovery = Recovery(session)
         scans = session.replies["scanner", None]
         deployments = {b"S" + did.encode(): did for did in session.domain.deployments}
-        valid_header = _header.fullmatch
+        # No other caller/site combination may have a successful acceptance.
+        owners = {}
+        for did, dep in session.domain.deployments.items():
+            team = dep["team_id"]
+            log = session.domain.history.by_deployment[did]
+            owners[f"A{team}/{did}".encode()] = session.replies["team", team], team, did, log
+            owners[f"A/{did}".encode()] = session.replies["ops", None], None, did, log
+        valid_header = _wire_header.fullmatch
         for record in records:
             if archive is None:
                 session.archive.append(record)
-            if record.startswith(b"S"):
-                name, raw_day, refs, raw_key = record.split(b" ", 3)
-                ident, key = deployments.get(name), raw_key.decode("latin1")
+            if not record:
+                raise ValueError("empty record")
+            tag = record[0]
+            if tag == b"S"[0]:
+                name, raw_day, refs, key = record.split(b" ", 3)
+                ident = deployments.get(name)
                 if ident is None or key in scans or valid_header(key) is None:
                     raise ValueError("bad scan command")
                 scans[key] = record, recovery.scan(ident, raw_day, refs)
+                continue
+            if tag == b"A"[0]:
+                name, aid, period, key = record.split(b" ", 3)
+                if recovery.stage != 4 or name not in owners:
+                    raise ValueError("invalid acceptance caller or stage")
+                ledger, team, did, log = owners[name]
+                if key in ledger or valid_header(key) is None:
+                    raise ValueError("bad acceptance key")
+                recovery.accept(team, did, log, aid, period)
+                ledger[key] = record
                 continue
             if record in BOUNDARIES:
                 recovery.upgrade(record)

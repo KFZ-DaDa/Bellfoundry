@@ -1,4 +1,4 @@
-"""Compact, portable history for high-volume scans and completed plans.
+"""Compact, portable history for scans, accepted risk and completed plans.
 
 A release's position in the successful release log is a stable identifier.
 Scans save those positions in *request* order. Plan results save the chosen
@@ -12,7 +12,7 @@ from operator import itemgetter
 from struct import Struct, iter_unpack, pack
 
 from domain import package_id, package_view, version_key
-from history import _Scan, _record
+from history import _Event, _Scan, _record
 from solver import Feasibility, bits, intervals
 from storage import (BEGIN_STAGE_2, BEGIN_STAGE_3, BEGIN_STAGE_4, DIRECT_STAGE_1,
                      DIRECT_STAGE_2, FROM_STAGE_1, encode)
@@ -312,6 +312,10 @@ class Recovery:
         self._ordered, self._links = {}, {}
         self._plain, self._semantic = [], []
         self._linked_groups = 0
+        self._issues = {}
+        self._periods = {}
+        self._accepting = None
+        self._intervals = {}
 
     @property
     def legacy(self):
@@ -337,6 +341,51 @@ class Recovery:
             raise ValueError("invalid stage boundary")
         self.receipts.clear()
 
+    def _flush_intervals(self):
+        # First intervals with equal endpoints can toggle a whole set
+        # of advisory bits at once. Only plans read this index on replay.
+        for (day, until), mask in self._intervals.items():
+            self._accepting.accept(mask, day, until, -1)
+        self._intervals.clear()
+
+    def accept(self, team, did, log, issue, period):
+        alert = self._issues.get(issue)
+        if alert is None:
+            raise ValueError("unknown accepted advisory")
+        aid, bit = alert
+        span = self._periods.get(period)
+        if span is None:
+            left, right = period.split(b"/")
+            day, until = int(left), int(right)
+            if day < 0 or until < day or f"{day}/{until}".encode() != period:
+                raise ValueError("bad acceptance days")
+            if len(self._periods) >= 1024:
+                self._periods.clear()
+            span = self._periods[period] = day, until
+        day, until = span
+        domain = self.domain
+        if day < domain.day:
+            raise ValueError("stale acceptance")
+        if did in self._pending:
+            self.flush(did)
+        if not log.events or not log.events[-1].active & bit:
+            raise ValueError("not exposed")
+        # The caller was checked against this deployment at decode time.
+        # Fold renewals through the live overlap and extension rules.
+        pair = did, aid
+        if pair in domain.acceptances:
+            self._flush_intervals()
+            domain.apply("acceptances", team, {
+                "day": day, "until": until, "deployment_id": did, "advisory_id": aid,
+            }, None)
+        else:
+            domain.day = day
+            domain.acceptances[pair] = [span]
+            if self._accepting is not log:
+                self._flush_intervals()
+                self._accepting = log
+            self._intervals[span] = self._intervals.get(span, 0) | bit
+
     def scan(self, did, raw_day, encoded):
         previous, day = self.last_day
         if raw_day != previous:
@@ -353,7 +402,7 @@ class Recovery:
         # trigger a redundant whole-catalog sweep.
         if not late and not self._catalog_valid:
             self._since_change += 1
-            threshold = 8 if self._masks and len(self._dirty) <= 2 else 64
+            threshold = 1 if self._masks and len(self._dirty) <= 2 else 64
             if self._since_change >= threshold:
                 self._coverage()
 
@@ -420,22 +469,38 @@ class Recovery:
         if not pending or (did is not None and did not in pending):
             return
         history = self.domain.history
-        previous = None
+        previous = previous_day = None
         for site in tuple(pending) if did is None else (did,):
             item = pending.pop(site)
-            self._record_scan(site, self.domain.deployments[site]["last_scan_day"], item)
+            dep = self.domain.deployments[site]
+            day = dep["last_scan_day"]
             snapshot = item.pairs
-            if snapshot is not previous:
-                previous = snapshot
+            if snapshot is not previous or day != previous_day:
+                previous, previous_day = snapshot, day
+                clean = None
+                if not item.coverage(self._masks):
+                    # Identical clean scans on a new day can share one
+                    # immutable event. No open interval can span this
+                    # moment, so no prior opening needs to be linked.
+                    scan = _Scan(day, snapshot, len(history._changes))
+                    clean = _Event(day, scan, 0, 0, 0, None)
                 packages = dict(snapshot)
                 refs = self.installed[site]
                 if len(refs) > 1:
                     keys = dict(itemgetter(*refs)(self._semantic))
                 else:
                     keys = dict([self._semantic[refs[0]]]) if refs else {}
-            # History shares immutable semantic maps. Deployments retain
-            # their own mutable copy of the scanner's package spellings.
-            self.domain.deployments[site]["packages"] = packages.copy()
+            events = history.by_deployment[site].events
+            if clean is not None and (not events or events[-1].day < day):
+                events.append(clean)
+                history._dirty.add(site)
+            else:
+                # Same-day scans must preserve the first moment's
+                # position even when the final inventory is clean.
+                self._record_scan(site, day, item)
+            # Only replacements occur during recovery. Split the mutable
+            # deployment maps once, just before publishing the result.
+            dep["packages"] = packages
             history._installed[site] = keys
 
     def invalidate_catalog(self, op, ident, body):
@@ -450,6 +515,7 @@ class Recovery:
                 a = self.domain.advisories[ident]
                 self._alerts[package_id(a)].append((1 << len(self._ids), a))
                 self._ids.append(ident)
+                self._issues[ident.encode()] = ident, self.domain.history._bits[ident]
             name = package_id(self.domain.advisories[ident])
             # Coverage affects extension proofs, but leaves already checked
             # release ranks, shared slot costs and dependency edges intact.
@@ -490,23 +556,30 @@ class Recovery:
         for name in self._dirty:
             if name not in book.group_ids:
                 continue
-            versions = sorted(domain.releases[name])
-            order = [book.refs[name, key] for key in versions]
-            self._ordered[book.group_ids[name]] = order
-            yanked = domain.yanked.get(name, ())
-            toggle = [0] * (len(order) + 1)
-            # Publication order is also the order of history's acceptance
-            # bits. Withdrawal never reassigns or renumbers an earlier bit.
-            for bit, advisory in self._alerts[name]:
-                if advisory["withdrawn_day"] is None:
-                    for start, end in intervals(versions, advisory["ranges"], name[0]):
-                        toggle[start] ^= bit
-                        toggle[end] ^= bit
             matches = domain.history._matches[name]
-            mask = 0
-            for rank, (delta, key, ref) in enumerate(zip(toggle, versions, order), 1):
-                mask ^= delta
-                self._masks[ref] = matches[key] = mask
+            group = book.group_ids[name]
+            order = self._ordered.get(group)
+            if not order or len(order) != len(domain.releases[name]):
+                versions = sorted(domain.releases[name])
+                order = self._ordered[group] = [book.refs[name, key] for key in versions]
+                toggle = [0] * (len(order) + 1)
+                # Publication order is the order of history's advisory bits.
+                for bit, advisory in self._alerts[name]:
+                    if advisory["withdrawn_day"] is None:
+                        for start, end in intervals(versions, advisory["ranges"], name[0]):
+                            toggle[start] ^= bit
+                            toggle[end] ^= bit
+                mask = 0
+                for delta, key in zip(toggle, versions):
+                    mask ^= delta
+                    matches[key] = mask
+            # Ranges may change many times between releases. Once all
+            # versions are indexed, History.cover already adjusts each
+            # affected bit on a publication, revision or withdrawal.
+            yanked = domain.yanked.get(name, ())
+            for rank, ref in enumerate(order, 1):
+                key = book.versions[ref]
+                self._masks[ref] = matches[key]
                 self._target[ref] = 0 if key in yanked else rank
             common = -1
             for ref in reversed(order):
@@ -562,6 +635,7 @@ class Recovery:
 
     def plan(self, day, slots, targets):
         """A completed plan is data. Enforce §§1 and 10 independently of rank."""
+        self._flush_intervals()
         if self.legacy:
             key = self.book.legacy_plan(targets)
         elif type(targets) is str:
@@ -651,4 +725,7 @@ class Recovery:
         if self.stage != 4:
             raise ValueError("missing stage boundary")
         self.book.columns = None
+        self._flush_intervals()
         self.flush()
+        for dep in self.domain.deployments.values():
+            dep["packages"] = dep["packages"].copy()
