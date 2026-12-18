@@ -178,6 +178,44 @@ class Revisions(unittest.TestCase):
         self.assertEqual(self.read("/summary")["open_exposures"], 0)
         self.transfer()
 
+    def test_backfills_reuse_spellings_across_changes_but_never_stale_coverage(self):
+        one = {"ecosystem": "heron", "package": "p", "version": "1"}
+        two = dict(one, version="2")
+        for item in (one, two):
+            self.write("/releases", dict(item, day=0))
+        first = [{"introduced": None, "fixed": "2"}]
+        self.write("/advisories", {"advisory_id": "a", "ecosystem": "heron", "package": "p",
+                                    "day": 0, "ranges": first, "severity": 90, "likelihood": 0})
+
+        def scan(day, item):
+            self.write("/deployments/d/scans", {"day": day, "packages": [item]}, "s", 200)
+
+        scan(0, one)
+        self.write("/plans", {"day": 0, "slots": 0}, "o")
+        alias = dict(one, version="1.0")
+        scan(0, alias)
+        scan(0, alias)
+        self.write("/advisories/a/amendments",
+                   {"day": 14, "ranges": [{"introduced": "2", "fixed": None}]}, status=200)
+        for i in range(80):
+            scan(i // 6, two if i // 6 == 7 else alias)
+        acceptance = {"deployment_id": "d", "advisory_id": "a", "day": 14, "until": 14}
+        self.write("/acceptances", acceptance, "t", 409)
+        self.write("/plans", {"day": 14, "slots": 1}, "o")
+        scan(14, alias)
+        self.write("/acceptances", acceptance, "t", 409)
+        self.write("/advisories/a/amendments", {"day": 14, "ranges": first}, status=200)
+        scan(14, alias)
+        self.write("/acceptances", acceptance, "t")
+        plan = self.write("/plans", {"day": 21, "slots": 1}, "o")
+        self.assertEqual(plan["plan"]["upgrades"], [dict(two, deployment_id="d")])
+        self.transfer()
+        self.assertEqual(self.read("/summary?as_of=7&known=13")["open_exposures"], 1)
+        self.assertEqual(self.read("/summary?as_of=7")["open_exposures"], 0)
+        self.assertEqual(self.read("/summary?as_of=14")["risk"], 0)
+        row, = self.read("/exposures")["exposures"]
+        self.assertEqual((row["opened_day"], row["accepted_until"], row["version"]), (14, None, "1.0"))
+
     def test_recovery_rechecks_expiration_amendments_and_ignored_closures(self):
         for version in ("1.0.0", "2.0.0"):
             self.write("/releases", {"day": 0, "package": "lib", "version": version})

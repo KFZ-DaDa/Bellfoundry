@@ -348,9 +348,10 @@ class Recovery:
         late = day < domain.day
         if late and (self.stage < 4 or day < domain.known_floor or day < domain.day - 14):
             raise ValueError("bad scan")
-        # Repeated scans amortize a range sweep. Small or frequently
-        # changing catalogs use the ordinary incremental index instead.
-        if not self._catalog_valid:
+        # Only on-time scans can use today's compiled release masks.
+        # Backfills require historical coverage anyway, so they never
+        # trigger a redundant whole-catalog sweep.
+        if not late and not self._catalog_valid:
             self._since_change += 1
             threshold = 8 if self._masks and len(self._dirty) <= 2 else 64
             if self._since_change >= threshold:
@@ -359,7 +360,8 @@ class Recovery:
         cached = self._scans.get(encoded)
         if cached is None:
             compact = b"," not in encoded
-            if compact and len(encoded) >= 8 and self.stage != 1 and self._catalog_valid:
+            if (compact and len(encoded) >= 8 and self.stage != 1
+                    and (self._catalog_valid or len(self._scans) >= 64)):
                 if self.book.columns is None:
                     self.book.columns = _ScanColumns(self.book._scan_items)
                 snapshot, installed = self.book.columns.resolve(self.book.scan_codes(encoded))
@@ -456,7 +458,9 @@ class Recovery:
         self._dirty.add(name)
         self._catalog_valid = False
         self._since_change = 0
-        self._scans.clear()
+        # Decoded package names, spellings and release positions are
+        # immutable. Retain them for late scans. The next range sweep
+        # resets cached masks before an on-time scan can use one.
 
     def _coverage(self):
         if self._catalog_valid:

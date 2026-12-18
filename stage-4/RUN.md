@@ -282,6 +282,7 @@ python -B check_history.py --days 180
 python -B check_history.py --days 180 --late
 python -B check_history.py --parallel
 python -B test_gauge_scale.py
+python -B test_gauge_backfill.py --days 180 --cpu
 ```
 
 The comparison applies each plan through scans and sums daily risk on
@@ -324,10 +325,14 @@ The history check compares saved end-of-day responses
 with dated reads in shuffled order, before and after import and restart.
 Add `--late` to include corrections, revisions and prior knowledge.
 The longer checks can take several minutes. These checks include application
-and local database work. The last two commands also measure loopback HTTP
-with in-memory SQLite. The parallel check sends batches of 50 historical
+and local database work. The parallel and scale checks also measure
+loopback HTTP with in-memory SQLite. The parallel check sends batches of 50 historical
 reads with up to 29 roots per exposure. The scale check rotates installed
 versions around a cycle and checks earlier plan receipts after import.
+The backfill check delays every scan by fourteen days and compares
+summaries and pages with a separate calculation after disk-backed HTTP
+import and restart. Its `--cpu` option also times a separate in-memory
+import.
 
 When Playwright and its Chromium headless shell are already available,
 set `PLAYWRIGHT_BROWSERS_PATH` to the browser installation and run these commands.
